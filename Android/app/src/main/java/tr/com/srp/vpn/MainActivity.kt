@@ -160,8 +160,12 @@ private fun App() {
                                             when (index) {
                                                 0 -> connect(selected, true)
                                                 1 -> {
-                                                    AppModel.put(selected.copy(allowInsecure = true))
-                                                    connect(selected, true)
+                                                    if (AppModel.put(selected.copy(allowInsecure = true))) {
+                                                        connect(selected, true)
+                                                    } else {
+                                                        VpnState.status.value = VpnState.Status.Disconnected
+                                                        ui.showAlert("Save Failed", "The profile could not be saved. Please try again.")
+                                                    }
                                                 }
                                                 else -> {
                                                     VpnState.lastError = null
@@ -196,7 +200,10 @@ private fun App() {
                 var shown by remember { mutableStateOf(modal) }
                 LaunchedEffect(modal) { if (modal != null) shown = modal }
                 when (val current = shown) {
-                    is Modal.Editor -> ProfileEditor(current.profile, onClose = { modal = null }, onSave = { AppModel.put(it); modal = null })
+                    is Modal.Editor -> ProfileEditor(current.profile, onClose = { modal = null }, onSave = {
+                        if (AppModel.put(it)) modal = null
+                        else ui.showAlert("Save Failed", "The profile could not be saved. Please try again.")
+                    })
                     Modal.Log -> LogScreen(onClose = { modal = null })
                     Modal.Settings -> SettingsScreen(onClose = { modal = null })
                     null -> Unit

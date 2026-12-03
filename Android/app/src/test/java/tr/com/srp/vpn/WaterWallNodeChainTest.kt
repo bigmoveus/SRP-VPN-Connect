@@ -10,11 +10,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.lang.reflect.Proxy
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -537,6 +539,26 @@ class WaterWallNodeChainTest {
         assertEquals("Nothing to convert or save again", file, profilesFile.readText())
     }
 
+    @Test
+    fun failedMigrationWritePreservesLegacySecretReferences() {
+        writeProfiles(storedLegacy(chainConfiguration("connections", "vless", true, "reality"), "LEGACY", outerSecret = "outer-secret"))
+        val originalFile = profilesFile.readText()
+        val originalSecrets = secrets.values.toMap()
+        val temporary = folder.newFolder("profiles.json.tmp")
+
+        val legacy = store().load().single()
+
+        assertEquals(originalFile, profilesFile.readText())
+        assertEquals(originalSecrets, secrets.values)
+        assertEquals(uuid, legacy.password)
+        assertEquals("outer-secret", legacy.outerSecret)
+        assertTrue(temporary.delete())
+        val migrated = store().load().single()
+        assertEquals(mapOf(migrated.chainRef to migrated.chainJson), secrets.values)
+        assertTrue(uuid in migrated.chainJson)
+        assertTrue("outer-secret" in migrated.chainJson)
+    }
+
     // WaterWall's WireGuard mode cannot start with an input hint: such a profile becomes a WireGuard profile
     @Test
     fun wireGuardModeProfileBecomesAWireGuardProfile() {
@@ -617,8 +639,37 @@ class WaterWallNodeChainTest {
         // Deleting a profile deletes its chain
         store().save(listOf(saved))
         val again = store().load().single()
-        store().deleteSecrets(again)
+        store().save(emptyList())
         assertFalse(again.chainRef in secrets.values)
+    }
+
+    @Test
+    fun failedProfileReplacementPreservesBothWaterWallChains() {
+        val first = Profile(chainJson = exampleJson)
+        val second = Profile(chainJson = branchedJson)
+        store().save(listOf(first, second))
+        val original = store().load()
+        val originalFile = profilesFile.readText()
+        val originalSecrets = secrets.values.toMap()
+        val updated = listOf(
+            original[0].copy(protocolType = "sstp", server = "vpn.example.com", password = "new-password"),
+            original[1].copy(chainJson = exampleJson),
+        )
+        val failingStore = ProfileStore(context, secrets) { _, _ ->
+            assertEquals(2, (secrets.values.keys - originalSecrets.keys).size)
+            throw IOException("Injected profile replacement failure")
+        }
+
+        assertThrows(IOException::class.java) { failingStore.save(updated) }
+
+        assertEquals(originalFile, profilesFile.readText())
+        assertEquals(originalSecrets, secrets.values)
+        assertEquals(original, store().load())
+        store().save(updated)
+        val (sstp, waterWall) = store().load()
+        assertEquals("new-password", sstp.password)
+        assertEquals(exampleJson, waterWall.chainJson)
+        assertEquals(setOf(sstp.passwordKey, waterWall.chainRef), secrets.values.keys)
     }
 
     @Test

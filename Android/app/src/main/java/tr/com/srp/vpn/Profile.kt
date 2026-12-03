@@ -5,6 +5,10 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.UUID
@@ -332,7 +336,7 @@ class AppSettings(context: Context) {
 
 /** The app's secrets, encrypted with a key that the Android Keystore holds; the counterpart of the iOS Keychain. Open for the tests,
  *  whose JVM has no Keystore. */
-open class SecretStore(context: Context) {
+open class SecretStore(context: Context, private val durableWrites: Boolean = false) {
     private val preferences = context.getSharedPreferences("secrets", Context.MODE_PRIVATE)
 
     private fun key(): SecretKey {
@@ -352,7 +356,12 @@ open class SecretStore(context: Context) {
     open fun set(name: String, value: String) {
         val cipher = Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key()) }
         val sealed = cipher.iv + cipher.doFinal(value.toByteArray())
-        preferences.edit().putString(name, Base64.encodeToString(sealed, Base64.NO_WRAP)).apply()
+        val edit = preferences.edit().putString(name, Base64.encodeToString(sealed, Base64.NO_WRAP))
+        if (durableWrites) {
+            if (!edit.commit()) throw IOException("Could not save credentials")
+        } else {
+            edit.apply()
+        }
     }
 
     open fun get(name: String): String? {
@@ -376,86 +385,106 @@ open class SecretStore(context: Context) {
 }
 
 /** Saved profiles, in the same parameter names as iOS: profiles.json holds no secret, the SecretStore holds the rest. */
-class ProfileStore(context: Context, private val secrets: SecretStore = SecretStore(context)) {
+class ProfileStore internal constructor(
+    context: Context,
+    private val secrets: SecretStore,
+    private val replaceFile: (File, File) -> Unit,
+) {
+    constructor(context: Context, secrets: SecretStore = SecretStore(context, durableWrites = true)) : this(context, secrets, { source, target ->
+        Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    })
+
     private val file = File(context.filesDir, "profiles.json")
     private val certificates = CertificateStore(context)
     private val settings = AppSettings(context)
 
-    fun load(): List<Profile> {
-        val all = (Json.parseOrNull(if (file.exists()) file.readText() else null) as? List<*>).orEmpty().filterIsInstance<Map<*, *>>()
+    private fun readStored(): List<Map<*, *>> =
+        (Json.parseOrNull(if (file.exists()) file.readText() else null) as? List<*>).orEmpty().filterIsInstance<Map<*, *>>()
+
+    fun load(): List<Profile> = synchronized(profileFileLock) {
+        val all = readStored()
         // Aether's Private mode (the user's own server) is gone: a profile of it cannot connect any more and leaves with its secrets
         val (removed, stored) = all.partition { it["type"] == "aether" && it["ae_mode"] == "private" }
-        removed.forEach { deleteSecrets(fromStored(it)) }
+        val loaded = stored.map(::fromStored)
         var converted = false
-        val profiles = stored.map { item ->
-            val profile = fromStored(item)
+        var geoIpUpdateUrl: String? = null
+        val profiles = loaded.map { profile ->
             if (!profile.hasLegacyWaterWallSettings) return@map profile
             // A WaterWall profile made with the former form becomes its node chain, once
             val chain = profile.convertedFromLegacyWaterWall()
             if (chain != null) {
                 converted = true
-                listOf(profile.passwordKey, profile.outerSecretRef).filter { it.isNotEmpty() }.forEach { secrets.delete(it) }
                 // The GeoIP update link is app-wide now (Settings → GeoIP Database): the first profile that had one gives it
-                if (settings.geoIpUpdateUrl.isEmpty()) profile.legacyGeoIpUpdateUrl?.let { settings.geoIpUpdateUrl = it }
+                if (geoIpUpdateUrl == null) geoIpUpdateUrl = profile.legacyGeoIpUpdateUrl
             }
             // One that cannot be converted starts as the empty chain, its former settings kept beside it
             val result = chain ?: profile.copy(chainJson = profile.chainJson.ifEmpty { NodeChain.emptyJson })
-            // The reference is given here, so that the profile in memory names the entry the save writes
+            // Even an unsaved empty chain needs a reference to distinguish it from the former form.
             if (result.isWaterWall && result.chainRef.isEmpty()) result.copy(chainRef = UUID.randomUUID().toString()) else result
         }
         // Re-save profiles that still contain a plaintext credential or WireGuard key, and an Aether profile an older build saved
         // (it wrote "ae_mode"): the save takes the WireGuard keys such a profile kept from Private mode out of the store.
-        if (converted || removed.isNotEmpty() || stored.any { item -> listOf("password", "ww_outer_secret", "wg_conf", "wg_private_key", "wg_preshared_key", "wg_header_protection_key", "proxy_password", "cert_p12", "ovpn_profile", "ae_license", "ae_mode").any { it in item } }) save(profiles)
-        return profiles
+        if (converted || removed.isNotEmpty() || stored.any { item -> listOf("password", "ww_outer_secret", "wg_conf", "wg_private_key", "wg_preshared_key", "wg_header_protection_key", "proxy_password", "cert_p12", "ovpn_profile", "ae_license", "ae_mode").any { it in item } }) {
+            val committed = try {
+                saveProfiles(profiles, all)
+            } catch (_: IOException) {
+                ConnectionLog.m("Profile migration could not be saved. It will be retried.")
+                return@synchronized loaded
+            }
+            if (settings.geoIpUpdateUrl.isEmpty()) geoIpUpdateUrl?.let { settings.geoIpUpdateUrl = it }
+            return@synchronized committed.map(::fromStored)
+        }
+        profiles
     }
 
     fun save(profiles: List<Profile>) {
-        val stored = profiles.map { toStored(it) }
+        synchronized(profileFileLock) { saveProfiles(profiles, readStored()) }
+    }
+
+    private fun saveProfiles(profiles: List<Profile>, previous: List<Map<*, *>>): List<Map<String, Any?>> {
+        val staged = mutableSetOf<String>()
+        fun stageSecret(reference: String, value: String): String {
+            val existing = reference.takeIf { it.isNotEmpty() }?.let(secrets::get)
+            // A secret the Keystore cannot read also loads as empty. Preserve that reference.
+            if (value.isEmpty()) return if (existing == null) reference else ""
+            if (value == existing) return reference
+            val replacement = UUID.randomUUID().toString()
+            staged.add(replacement)
+            secrets.set(replacement, value)
+            return replacement
+        }
         val temporary = File(file.path + ".tmp")
-        temporary.writeText(Json.write(stored, pretty = true, sortedKeys = true))
-        temporary.renameTo(file)
-    }
-
-    fun deleteSecrets(profile: Profile) {
-        listOf(profile.passwordKey, profile.outerSecretRef, profile.wgSecretRef, profile.proxyPasswordRef, profile.ovpnProfileRef, profile.aetherLicenseRef,
-            profile.chainRef).filter { it.isNotEmpty() }.forEach { secrets.delete(it) }
-    }
-
-    private fun toStored(profile: Profile): Map<String, Any?> {
-        var saved = profile
-        // A profile moved to another protocol leaves its chain
-        if (!saved.isWaterWall && saved.chainRef.isNotEmpty()) {
-            secrets.delete(saved.chainRef)
-            saved = saved.copy(chainRef = "", chainJson = "")
-        }
-        if (saved.isWaterWall && saved.configJson.isEmpty()) {
-            // The former form's UUID, password and outer secret are in the chain now
-            listOf(saved.passwordKey, saved.outerSecretRef).filter { it.isNotEmpty() }.forEach { secrets.delete(it) }
-            saved = saved.copy(password = "", passwordKey = "", outerSecret = "", outerSecretRef = "")
-        }
-        if (saved.password.isNotEmpty()) {
-            if (saved.passwordKey.isEmpty()) saved = saved.copy(passwordKey = UUID.randomUUID().toString())
-            secrets.set(saved.passwordKey, saved.password)
-        } else if (saved.passwordKey.isNotEmpty() && secrets.get(saved.passwordKey) != null) {
-            // A secret the Keystore cannot read now also loads as empty, so only one that reads was really cleared.
-            secrets.delete(saved.passwordKey)
-        }
-        if (saved.outerSecret.isNotEmpty()) {
-            if (saved.outerSecretRef.isEmpty()) saved = saved.copy(outerSecretRef = UUID.randomUUID().toString())
-            secrets.set(saved.outerSecretRef, saved.outerSecret)
-        }
-        if (saved.isTlsVpn || saved.isSsh || saved.isOpenVpn) return sstpStored(saved)
-        if (saved.isAether) {
-            // Aether has no WireGuard keys: what a profile moved from WireGuard, or saved by an older build, left in the store goes
-            if (saved.wgSecretRef.isNotEmpty()) secrets.delete(saved.wgSecretRef)
-            // CheckConnectData's keys for an Aether profile; the WARP+ license goes to the store
-            if (saved.aetherLicense.isNotEmpty()) {
-                if (saved.aetherLicenseRef.isEmpty()) saved = saved.copy(aetherLicenseRef = UUID.randomUUID().toString())
-                secrets.set(saved.aetherLicenseRef, saved.aetherLicense)
-            } else if (saved.aetherLicenseRef.isNotEmpty() && secrets.get(saved.aetherLicenseRef) != null) {
-                secrets.delete(saved.aetherLicenseRef)
-                saved = saved.copy(aetherLicenseRef = "")
+        val stored = try {
+            val entries = profiles.map { toStored(it, ::stageSecret) }
+            FileOutputStream(temporary).use { output ->
+                output.write(Json.write(entries, pretty = true, sortedKeys = true).toByteArray(Charsets.UTF_8))
+                output.fd.sync()
             }
+            replaceFile(temporary, file)
+            entries
+        } catch (error: Exception) {
+            staged.forEach { ref -> runCatching { secrets.delete(ref) }.exceptionOrNull()?.let(error::addSuppressed) }
+            throw IOException("Could not save profiles", error)
+        } finally {
+            runCatching { if (temporary.isFile) temporary.delete() }
+        }
+        for (reference in secretReferences(previous) - secretReferences(stored)) {
+            runCatching { secrets.delete(reference) }.onFailure {
+                ConnectionLog.m("A retired profile credential could not be removed.")
+            }
+        }
+        return stored
+    }
+
+    private fun secretReferences(profiles: List<Map<*, *>>): Set<String> = profiles.flatMap { profile ->
+        secretFields.mapNotNull { field -> (profile[field] as? String)?.takeIf { it.isNotEmpty() } }
+    }.toSet()
+
+    private fun toStored(saved: Profile, stageSecret: (String, String) -> String): Map<String, Any?> {
+        if (saved.isTlsVpn || saved.isSsh || saved.isOpenVpn) return sstpStored(saved, stageSecret)
+        if (saved.isAether) {
+            // CheckConnectData's keys for an Aether profile; the WARP+ license goes to the store
+            val licenseRef = stageSecret(saved.aetherLicenseRef, saved.aetherLicense)
             val stored = linkedMapOf<String, Any?>(
                 "type" to "aether", "desc" to saved.desc, "node_id" to saved.nodeId, "address" to saved.server, "port" to saved.port,
                 "ae_transport" to saved.aetherTransport, "ae_scan" to saved.aetherScan, "ae_tor" to saved.aetherTor,
@@ -463,30 +492,23 @@ class ProfileStore(context: Context, private val secrets: SecretStore = SecretSt
                 "auto_reconnect" to saved.autoReconnect, "retry_times" to saved.retryTimes.toLong(),
                 "on_sleep" to listOf("off", "pause", "stay")[saved.onSleep], "log_level" to listOf("normal", "expert", "debug")[saved.logLevel],
             )
-            if (saved.aetherLicenseRef.isNotEmpty()) stored["ae_license_ref"] = saved.aetherLicenseRef
+            if (licenseRef.isNotEmpty()) stored["ae_license_ref"] = licenseRef
             return stored
         }
-        val keys = LinkedHashMap<String, Any?>()
-        if (saved.wgConfig.isNotEmpty()) keys["conf"] = saved.wgConfig
-        if (saved.wgPrivateKey.isNotEmpty()) keys["private_key"] = saved.wgPrivateKey
-        if (saved.wgPresharedKey.isNotEmpty()) keys["preshared_key"] = saved.wgPresharedKey
-        if (saved.wgHeaderProtectionKey.isNotEmpty()) keys["header_protection_key"] = saved.wgHeaderProtectionKey
-        // WaterWall's WireGuard mode is a WireGuard profile now, so a WaterWall profile keeps no keys
-        if (keys.isNotEmpty() && !saved.isWaterWall) {
-            if (saved.wgSecretRef.isEmpty()) saved = saved.copy(wgSecretRef = UUID.randomUUID().toString())
-            secrets.set(saved.wgSecretRef, Json.write(keys))
-        } else if (saved.wgSecretRef.isNotEmpty() && secrets.get(saved.wgSecretRef) != null) {
-            secrets.delete(saved.wgSecretRef)
-            saved = saved.copy(wgSecretRef = "")
-        }
         if (saved.isWireGuard) {
+            val keys = LinkedHashMap<String, Any?>()
+            if (saved.wgConfig.isNotEmpty()) keys["conf"] = saved.wgConfig
+            if (saved.wgPrivateKey.isNotEmpty()) keys["private_key"] = saved.wgPrivateKey
+            if (saved.wgPresharedKey.isNotEmpty()) keys["preshared_key"] = saved.wgPresharedKey
+            if (saved.wgHeaderProtectionKey.isNotEmpty()) keys["header_protection_key"] = saved.wgHeaderProtectionKey
+            val wgRef = stageSecret(saved.wgSecretRef, if (keys.isEmpty()) "" else Json.write(keys))
             // CheckConnectData's keys for a WireGuard or AmneziaWG profile; the keys and the imported file went to the store above
             val stored = linkedMapOf<String, Any?>(
                 "type" to saved.protocolType, "desc" to saved.desc, "node_id" to saved.nodeId, "address" to saved.server, "port" to saved.port,
                 "auto_reconnect" to saved.autoReconnect, "retry_times" to saved.retryTimes.toLong(),
                 "on_sleep" to listOf("off", "pause", "stay")[saved.onSleep], "log_level" to listOf("normal", "expert", "debug")[saved.logLevel],
                 "wg_peer_public_key" to saved.wgPeerPublicKey, "wg_address" to saved.wgAddress, "wg_dns" to saved.wgDns,
-                "wg_allowed_ips" to saved.wgAllowedIps, "wg_keepalive" to saved.wgKeepalive.toLong(), "wg_secret_ref" to saved.wgSecretRef,
+                "wg_allowed_ips" to saved.wgAllowedIps, "wg_keepalive" to saved.wgKeepalive.toLong(), "wg_secret_ref" to wgRef,
             )
             if (saved.isAmnezia) {
                 // The AmneziaWG fields under CheckConnectData's keys (the header protection key went to the store with the keys)
@@ -505,21 +527,20 @@ class ProfileStore(context: Context, private val secrets: SecretStore = SecretSt
         }
         // The chain holds UUIDs and passwords, so it goes to the store and the list keeps its reference (an entry the Keystore cannot
         // read now loads as an empty chain and stays as it is)
-        if (saved.chainJson.isNotEmpty()) {
-            if (saved.chainRef.isEmpty()) saved = saved.copy(chainRef = UUID.randomUUID().toString())
-            secrets.set(saved.chainRef, saved.chainJson)
-        }
+        val chainRef = if (saved.chainJson.isEmpty()) saved.chainRef else stageSecret(saved.chainRef, saved.chainJson)
         val stored = linkedMapOf<String, Any?>(
             "type" to "waterwall", "desc" to saved.desc, "node_id" to saved.nodeId, "address" to saved.server, "port" to saved.port,
-            "ww_chain_ref" to saved.chainRef, "ww_probe_ip" to saved.probeIp, "ww_dns_probe_ip" to saved.dnsProbeIp,
+            "ww_chain_ref" to chainRef, "ww_probe_ip" to saved.probeIp, "ww_dns_probe_ip" to saved.dnsProbeIp,
             "ww_fake_dns" to saved.fakeDns, "ww_auto_switch" to saved.autoSwitch,
             "auto_reconnect" to saved.autoReconnect, "retry_times" to saved.retryTimes.toLong(), "switch_to_wifi" to saved.switchToWifi,
             "on_sleep" to listOf("off", "pause", "stay")[saved.onSleep], "log_level" to listOf("normal", "expert", "debug")[saved.logLevel],
         )
-        if (saved.configJson.isNotEmpty()) {
+        if (saved.hasLegacyWaterWallSettings) {
             // A profile whose conversion failed keeps its former settings until a chain is saved for it
+            val passwordKey = stageSecret(saved.passwordKey, saved.password)
+            val outerRef = if (saved.outerSecret.isEmpty()) saved.outerSecretRef else stageSecret(saved.outerSecretRef, saved.outerSecret)
             stored.putAll(linkedMapOf("ww_config" to saved.configJson, "username" to saved.username, "allowInsecure" to saved.allowInsecure,
-                "password_key" to saved.passwordKey, "ww_outer_secret_ref" to saved.outerSecretRef, "ww_smart_routing" to saved.smartRouting,
+                "password_key" to passwordKey, "ww_outer_secret_ref" to outerRef, "ww_smart_routing" to saved.smartRouting,
                 "tls_frag" to saved.tlsFragMode.toLong(), "tls_frag_first" to saved.tlsFragFirst.toLong(),
                 "tls_frag_following" to saved.tlsFragFollowing.toLong(), "sni" to saved.customSni))
         }
@@ -527,24 +548,13 @@ class ProfileStore(context: Context, private val secrets: SecretStore = SecretSt
     }
 
     /** CheckConnectData's keys for an SSTP, SoftEther, SSL VPN, SSH or OpenVPN profile; the proxy password and the .ovpn go to the store like the main one. */
-    private fun sstpStored(profile: Profile): Map<String, Any?> {
-        var saved = profile
-        // A profile moved from WaterWall has no WireGuard keys left to keep
-        if (saved.wgSecretRef.isNotEmpty()) {
-            secrets.delete(saved.wgSecretRef)
-            saved = saved.copy(wgSecretRef = "")
-        }
-        if (saved.proxyPassword.isNotEmpty()) {
-            if (saved.proxyPasswordRef.isEmpty()) saved = saved.copy(proxyPasswordRef = UUID.randomUUID().toString())
-            secrets.set(saved.proxyPasswordRef, saved.proxyPassword)
-        } else if (saved.proxyPasswordRef.isNotEmpty() && secrets.get(saved.proxyPasswordRef) != null) {
-            secrets.delete(saved.proxyPasswordRef)
-            saved = saved.copy(proxyPasswordRef = "")
-        }
+    private fun sstpStored(saved: Profile, stageSecret: (String, String) -> String): Map<String, Any?> {
+        val passwordKey = stageSecret(saved.passwordKey, saved.password)
+        val proxyPasswordRef = stageSecret(saved.proxyPasswordRef, saved.proxyPassword)
         val eap = saved.eap
         val stored = linkedMapOf<String, Any?>(
             "type" to saved.protocolType, "desc" to saved.desc, "node_id" to saved.nodeId, "username" to saved.username, "address" to saved.server,
-            "port" to saved.effectivePort, "password_key" to saved.passwordKey,
+            "port" to saved.effectivePort, "password_key" to passwordKey,
             "chap_enable" to saved.allowLegacyPapChap, "mschap2_enable" to saved.mschap2, "pap_enable" to saved.allowLegacyPapChap,
             "allowInsecure" to saved.allowInsecure, "allow_legacy_papchap" to saved.allowLegacyPapChap, "auth_method" to saved.authMethod,
             "eapmschapv2_enable" to eap.eapMschapv2Enabled, "peap_enable" to eap.peapEnabled, "peap_require_cb" to eap.peapRequireCryptoBinding,
@@ -563,7 +573,7 @@ class ProfileStore(context: Context, private val secrets: SecretStore = SecretSt
         if (saved.proxyAddress.isNotEmpty()) stored["proxy_host"] = saved.proxyAddress
         if (saved.proxyPort.isNotEmpty()) stored["proxy_port"] = saved.proxyPort
         if (saved.proxyUsername.isNotEmpty()) stored["proxy_user"] = saved.proxyUsername
-        if (saved.proxyPasswordRef.isNotEmpty()) stored["proxy_pass_ref"] = saved.proxyPasswordRef
+        if (proxyPasswordRef.isNotEmpty()) stored["proxy_pass_ref"] = proxyPasswordRef
         if (saved.pacUrl.isNotEmpty()) stored["pac_url"] = saved.pacUrl
         if (saved.tlsFragFirst > 0) stored["tls_frag_first"] = saved.tlsFragFirst.toLong()
         if (saved.tlsFragFollowing > 0) stored["tls_frag_following"] = saved.tlsFragFollowing.toLong()
@@ -590,9 +600,7 @@ class ProfileStore(context: Context, private val secrets: SecretStore = SecretSt
         if (saved.isOpenVpn) {
             // CheckConnectData's keys for an OpenVPN profile; the .ovpn itself goes to the store (it holds the private key)
             if (saved.ovpnProfile.isNotEmpty()) {
-                if (saved.ovpnProfileRef.isEmpty()) saved = saved.copy(ovpnProfileRef = UUID.randomUUID().toString())
-                secrets.set(saved.ovpnProfileRef, saved.ovpnProfile)
-                stored["ovpn_profile_ref"] = saved.ovpnProfileRef
+                stored["ovpn_profile_ref"] = stageSecret(saved.ovpnProfileRef, saved.ovpnProfile)
             }
             stored["stunnel"] = saved.ovpnStunnelEnabled
             if (saved.ovpnStunnelHost.isNotEmpty()) stored["stunnel_host"] = saved.ovpnStunnelHost
@@ -729,6 +737,12 @@ class ProfileStore(context: Context, private val secrets: SecretStore = SecretSt
             aetherLicense = text("ae_license").ifEmpty { text("ae_license_ref").let { if (it.isNotEmpty()) secrets.get(it).orEmpty() else "" } },
             aetherLicenseRef = text("ae_license_ref"),
         )
+    }
+
+    private companion object {
+        val profileFileLock = Any()
+        val secretFields = listOf("password_key", "ww_outer_secret_ref", "wg_secret_ref", "proxy_pass_ref", "ovpn_profile_ref",
+            "ae_license_ref", "ww_chain_ref")
     }
 }
 

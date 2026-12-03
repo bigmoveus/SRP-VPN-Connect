@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import java.io.IOException
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
@@ -46,26 +47,31 @@ object AppModel {
         loadSavedLatency()
     }
 
-    fun put(profile: Profile) {
-        val index = profiles.indexOfFirst { it.nodeId == profile.nodeId }
-        if (index >= 0) profiles[index] = profile else profiles.add(profile)
-        save()
+    fun put(profile: Profile): Boolean {
+        val updated = profiles.toMutableList()
+        val index = updated.indexOfFirst { it.nodeId == profile.nodeId }
+        if (index >= 0) updated[index] = profile else updated.add(profile)
+        return save(updated)
     }
 
-    fun delete(profile: Profile) {
-        store.deleteSecrets(profile)
-        profiles.removeAll { it.nodeId == profile.nodeId }
+    fun delete(profile: Profile): Boolean {
+        if (!save(profiles.filterNot { it.nodeId == profile.nodeId })) return false
         if (selectedId == profile.nodeId) selectedId = null
-        save()
         saveLatency() // drops the deleted profile's result
+        return true
     }
 
-    private fun save() {
-        store.save(profiles)
+    private fun save(updated: List<Profile>): Boolean {
+        try {
+            store.save(updated)
+        } catch (_: IOException) {
+            return false
+        }
         // The save gives new profiles their secret references.
         val saved = store.load()
         profiles.clear()
         profiles.addAll(saved)
+        return true
     }
 
     private fun loadSavedLatency() {

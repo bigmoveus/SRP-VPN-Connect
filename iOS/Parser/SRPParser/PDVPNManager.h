@@ -19,6 +19,9 @@ typedef void(^YDUnsafeAuthRequest)(YDUnsafeAuthResponse response);
 
 @class YDItemInfo;
 
+/// Posted on the main queue with the human-readable preparation failure in userInfo[@"message"].
+FOUNDATION_EXPORT NSNotificationName const SRPVPNPreparationDidFailNotification;
+
 typedef enum : NSUInteger {
     YDVPNStatusIDLE = 0,
     YDVPNStatusConnecting,

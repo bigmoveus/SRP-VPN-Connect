@@ -116,6 +116,7 @@
 
 - (void)stopRuntimeLocked {
     self.runtimeStops++;
+    [super stopRuntimeLocked];
 }
 
 - (BOOL)runtimeCanAcceptPackets {
@@ -187,6 +188,8 @@ static UILabel *SRPLatencyLabel(UIView *view, NSString *text) {
 @interface PDVPNManager (SRPManagerTesting)
 + (NSSet<NSString *> *)credentialReferencesInProviderConfiguration:(NSDictionary *)configuration;
 - (NSDictionary *)configurationForServer:(NSDictionary *)server;
+- (NSUInteger)beginConnectionForNode:(NSString *)nodeID;
+- (BOOL)queueConnectionWithOneTimeTrustForServer:(NSDictionary *)server generation:(NSUInteger)generation;
 - (void)loadVPNManager:(YDProviderManagerCompletion)completion;
 - (void)createVPNConfiguration:(YDProviderManagerCompletion)completion;
 - (void)handlePreferences:(NSArray *)managers completion:(YDProviderManagerCompletion)completion;
@@ -361,6 +364,51 @@ static NSString *SRPWWImportProblem(NSArray *nodes) {
     XCTAssertEqualObjects(store.starts.firstObject[@"node_id"], @"new");
     XCTAssertTrue([store.starts.firstObject[@"uri"] hasPrefix:@"ssh://"]);
     XCTAssertEqualObjects(store.protocolConfiguration.providerConfiguration[@"configuration"], store.starts.firstObject);
+}
+
+- (void)testOneTimeTLSApprovalOnlyReachesLaunchOptions {
+    SRPTestVPNManager *manager = [SRPTestVPNManager new];
+    SRPTestVPNPreferences *store = manager.preferences;
+    NSDictionary *profile = @{@"type": @"sstp", @"node_id": @"tls", @"address": @"vpn.example", @"port": @"443",
+                              @"username": @"", @"password": @"", @"allowInsecure": @NO};
+    NSUInteger generation = [manager beginConnectionForNode:profile[@"node_id"]];
+    XCTAssertTrue([manager queueConnectionWithOneTimeTrustForServer:profile generation:generation]);
+    store.saved(nil);
+    store.reloaded(nil);
+
+    NSString *savedURI = store.protocolConfiguration.providerConfiguration[@"configuration"][@"uri"];
+    NSString *launchURI = store.starts.firstObject[@"uri"];
+    XCTAssertTrue([savedURI containsString:@"&allowInsecure=0"]);
+    XCTAssertTrue([launchURI containsString:@"&allowInsecure=1"]);
+}
+
+- (void)testTunnelConfigurationKeepsOnlyReferencesForSavedCredentials {
+    PDVPNManager *manager = [PDVPNManager new];
+    NSMutableDictionary *profile = [@{@"type": @"sstp", @"address": @"vpn.example", @"port": @"443", @"username": @"vpnuser",
+                                     @"password": @"dummy-secret", @"password_key": @"account-ref"} mutableCopy];
+    NSDictionary *options = [manager configurationForServer:profile];
+    XCTAssertEqualObjects(options[@"password_key"], @"account-ref");
+    NSURL *url = [NSURL URLWithString:options[@"uri"]];
+    XCTAssertEqualObjects([PDVPNManager credentialsFromTunnelURIUser:url.user], (@[@"vpnuser", @""]));
+
+    profile[@"type"] = @"aether";
+    profile[@"ae_license"] = @"dummy-license";
+    profile[@"ae_license_ref"] = @"license-ref";
+    options = [manager configurationForServer:profile];
+    XCTAssertEqualObjects(options[@"ae_license_ref"], @"license-ref");
+    XCTAssertFalse([options[@"uri"] containsString:@"ae_license="]);
+    XCTAssertEqualObjects([PDVPNManager credentialReferencesInProviderConfiguration:@{@"configuration": options}],
+                          ([NSSet setWithArray:@[@"account-ref", @"license-ref"]]));
+
+    profile[@"type"] = @"waterwall";
+    profile[@"ww_chain_ref"] = @"chain-ref";
+    profile[@"ww_outer_secret"] = @"dummy-outer-secret";
+    profile[@"wg_conf"] = @"dummy-wireguard-config";
+    options = [manager configurationForServer:profile][@"waterwall"];
+    XCTAssertEqualObjects(options[@"ww_chain_ref"], @"chain-ref");
+    XCTAssertNil(options[@"password"]);
+    XCTAssertNil(options[@"ww_outer_secret"]);
+    XCTAssertNil(options[@"wg_conf"]);
 }
 
 - (void)testInstalledVPNReferencesIncludeLegacyURLsAndWaterWallFallbacks {
@@ -897,6 +945,8 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
     XCTAssertTrue([tun hasPrefix:@"Node \"tun\" is a TunDevice node: SRP supplies TunDevice and PacketsToConnection itself"], @"%@", tun);
     NSString *ptc = SRPWWImportProblem((@[hint, out, @{@"name": @"ptc", @"type": @"PacketsToConnection", @"settings": @{}}]));
     XCTAssertTrue([ptc hasPrefix:@"Node \"ptc\" is a PacketsToConnection node"], @"%@", ptc);
+    XCTAssertEqualObjects(SRPWWImportProblem((@[hint, out, @{@"name": @"server", @"type": @"TlsServer"}])),
+                          @"Node \"server\" is a TlsServer node, which the app's WaterWall does not include.");
     NSString *missing = SRPWWImportProblem(@[hint]);
     XCTAssertTrue([missing containsString:@"\"out\""], @"The missing target is named: %@", missing);
     NSString *cycle = SRPWWImportProblem((@[hint, @{@"name": @"out", @"type": @"TlsClient", @"settings": @{}, @"next": @"input"}]));
@@ -5265,6 +5315,33 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
     [SRPKeychain deletePasswordForKey:keys];
 }
 
+- (void)testClearingProxyPasswordDropsReferenceFromSavedAndConnectionOptions {
+    NodeModel *profile = [NodeModel new];
+    profile.proxyMode = 1;
+    profile.proxyAddress = @"proxy.example.com";
+    profile.proxyPort = @"8080";
+    profile.proxyPassword = @"dummy proxy password";
+    NSDictionary *stored = [CheckConnectData storedParametersForProfile:profile];
+    NSString *reference = stored[@"proxy_pass_ref"];
+    XCTAssertGreaterThan(reference.length, 0U);
+    if (!reference.length) return;
+    @try {
+        profile = [CheckConnectData getModalForDic:stored];
+        XCTAssertEqualObjects(profile.proxyPassword, @"dummy proxy password");
+        profile.proxyPassword = @"";
+        NSDictionary *cleared = [CheckConnectData storedParametersForProfile:profile];
+        XCTAssertNotNil(cleared);
+        XCTAssertNil(cleared[@"proxy_pass_ref"]);
+        XCTAssertEqualObjects([SRPKeychain passwordForKey:reference], @"dummy proxy password");
+
+        NodeModel *reloaded = [CheckConnectData getModalForDic:cleared];
+        XCTAssertNotNil(reloaded);
+        XCTAssertNil([CheckConnectData checkConnectParmer:reloaded][@"proxy_pass_ref"]);
+    } @finally {
+        [SRPKeychain deletePasswordForKey:reference];
+    }
+}
+
 /// The WARP+ license is a credential: the list keeps only its Keychain key, a license an older build saved with the
 /// profile moves to the Keychain when the list loads, and the entry leaves with the license or with the profile
 - (void)testAetherLicenseIsKeptInTheKeychain {
@@ -5280,6 +5357,7 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
         XCTAssertEqualObjects([SRPKeychain passwordForKey:ref], license);
         XCTAssertEqualObjects([CheckConnectData getModalForDic:stored].aetherLicense, license);
         XCTAssertEqualObjects([CheckConnectData checkConnectParmer:model][@"ae_license"], license, @"Connecting still gets it");
+        XCTAssertEqualObjects([CheckConnectData connectParametersForProfile:model amongProfiles:@[model]][@"ae_license_ref"], ref);
         // The old entry remains usable until the list containing the cleared profile is committed.
         model.aetherLicense = @"";
         XCTAssertNil([CheckConnectData storedParametersForProfile:model][@"ae_license_ref"]);
@@ -5673,6 +5751,57 @@ static NSData *SRPTestWWDNSReply(NSData *query, NSString *source) {
     [self waitForExpectations:@[failed] timeout:2];
     XCTAssertFalse([[client valueForKey:@"up"] boolValue]);
     XCTAssertEqual(connected, 0U);
+    [client closeAndWait];
+}
+
+- (void)testWaterWallIgnoresSettingsCompletionFromReplacedRuntime {
+    SRPWaterWallClient *client = [SRPWaterWallClient new];
+    dispatch_queue_t worker = [client valueForKey:@"worker"];
+    NSMutableArray *applications = [NSMutableArray new];
+    __block NSUInteger connected = 0;
+    [client setValue:[^(NEPacketTunnelNetworkSettings *settings, void (^completion)(NSError *error)) {
+        (void)settings;
+        [applications addObject:[completion copy]];
+    } copy] forKey:@"settingsCb"];
+    [client setValue:[^{ connected++; } copy] forKey:@"connectedCb"];
+    dispatch_sync(worker, ^{
+        [client finishProbe];
+        [client stopRuntimeLocked];
+        [client finishProbe];
+    });
+    XCTAssertEqual(applications.count, 1U);
+    if (applications.count == 1) {
+        void (^apply)(NSError *) = applications.firstObject;
+        apply(nil);
+        dispatch_sync(worker, ^{});
+        XCTAssertEqual(applications.count, 2U);
+        XCTAssertEqual(connected, 0U);
+    }
+    if (applications.count == 2) {
+        void (^apply)(NSError *) = applications.lastObject;
+        apply(nil);
+        dispatch_sync(worker, ^{});
+        XCTAssertEqual(connected, 1U);
+    }
+    [client closeAndWait];
+}
+
+- (void)testWaterWallWakeSuppressesRetryScheduledBeforeSleep {
+    SRPWaterWallLifecycleTestClient *client = [SRPWaterWallLifecycleTestClient new];
+    client.onSleep = 1;
+    client.failuresBeforeSuccess = 1;
+    [self startWaterWallLifecycleClient:client failure:nil];
+    dispatch_queue_t worker = [client valueForKey:@"worker"];
+    dispatch_sync(worker, ^{});
+    XCTAssertTrue([[client valueForKey:@"reconnectPending"] boolValue]);
+    [client pauseForSleep];
+    [client wakeFromSleep];
+    XCTestExpectation *settled = [self expectationWithDescription:@"The old retry leaves the runtime started on wake alone"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2200 * NSEC_PER_MSEC), worker, ^{
+        XCTAssertEqual(client.runtimeStarts, 2);
+        [settled fulfill];
+    });
+    [self waitForExpectations:@[settled] timeout:4];
     [client closeAndWait];
 }
 

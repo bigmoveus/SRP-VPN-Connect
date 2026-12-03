@@ -52,7 +52,7 @@ class DeviceMatrix(SupportedMatrix):
             raise ValueError("SRP_TEST_CONFIGURATION must be Debug or Release")
         self.derived_data = Path(os.environ.get("SRP_TEST_DERIVED_DATA") or
                                  tempfile.mkdtemp(prefix="srp-waterwall-device-matrix-"))
-        self.scheme = os.environ.get("SRP_TEST_SCHEME", "SRPWWLive")
+        self.scheme = os.environ.get("SRP_TEST_SCHEME", "SRP-VPN-Connect")
         self.control = os.environ.get("SRP_TEST_SSH_CONTROL", "none")
         # A key avoids handing the harness a password; without one, the askpass flow is used.
         self.identity = os.environ.get("SRP_TEST_SSH_IDENTITY")
@@ -539,8 +539,9 @@ class DeviceMatrix(SupportedMatrix):
         run_logged(command, self.work / "cleanup-device.log", env=env, timeout=90)
 
     def xcode_command(self, env, test):
+        configuration = "Release" if test == "testOrdinaryWaterWallConnectionLogWhenConfigured" else self.configuration
         command = ["xcodebuild", "test", "-workspace", str(self.root / "iOS/SRP-VPN-Connect.xcworkspace"),
-                   "-scheme", self.scheme, "-configuration", self.configuration, "-destination", f"id={self.device}",
+                   "-scheme", self.scheme, "-configuration", configuration, "-destination", f"id={self.device}",
                    "-derivedDataPath", str(self.derived_data),
                    f"-only-testing:SRP-VPN-ConnectTests/SROptionsTests/{test}"]
         key_path = os.environ.get("SRP_TEST_ASC_KEY_PATH")

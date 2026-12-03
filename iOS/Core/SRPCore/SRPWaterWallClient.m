@@ -39,6 +39,7 @@
     BOOL _retryScheduled;
     BOOL _sleepPaused;
     BOOL _reconnectPending;
+    _Atomic(NSUInteger) _runtimeGeneration;
     NSInteger _failedAttempts;
     nw_path_monitor_t _pathMonitor;
     BOOL _lastPathHadWifi;
@@ -53,6 +54,7 @@
     NSUInteger _probeRun;
     uint64_t _lastReceivedBytes;
     BOOL _runtimeReady;
+    BOOL _settingsInFlight;
     NSSet<NSString *> *_logSecrets; // immutable while this native runtime is running
     NSString *_startupProblem;   // WaterWall's first fatal line since the runtime started; guarded by @synchronized (self)
 }
@@ -413,7 +415,10 @@ static void SRPWWPacket(void *context, const uint8_t *packet, size_t length) {
         int family = (packet[0] >> 4) == 6 ? AF_INET6 : AF_INET;
         if (client->_outputCb) client->_outputCb(data, family);
         if (!client->_closed && client->_probeStage > 0 && client->_probeStage < 6) {
-            dispatch_async(client->_worker, ^{ [client handleProbePacket:data]; });
+            NSUInteger generation = client->_runtimeGeneration;
+            dispatch_async(client->_worker, ^{
+                if (client->_runtimeGeneration == generation) [client handleProbePacket:data];
+            });
         }
     }
 }
@@ -487,18 +492,22 @@ static void SRPWWLog(void *context, int level, const char *message, size_t lengt
 
 static void SRPWWReady(void *context) {
     SRPWaterWallClient *client = (__bridge SRPWaterWallClient *)context;
+    NSUInteger generation = client->_runtimeGeneration;
     dispatch_async(client->_worker, ^{
+        if (client->_runtimeGeneration != generation || client->_closed || client->_sleepPaused) return;
         client->_runtimeReady = YES;
-        if (client->_closed || client->_sleepPaused || client->_up || client->_probeStage != 0) return;
+        if (client->_up || client->_probeStage != 0) return;
         [client beginDataPlaneProbe];
     });
 }
 
 static void SRPWWFailure(void *context, int code, const char *message) {
     SRPWaterWallClient *client = (__bridge SRPWaterWallClient *)context;
+    NSUInteger generation = client->_runtimeGeneration;
+    NSString *reason = message ? @(message) : @"WaterWall runtime stopped";
     SSLogM(@"WaterWall: native runtime exited with code %d", code);
     dispatch_async(client->_worker, ^{
-        if (client->_closed || client->_sleepPaused) return;
+        if (client->_runtimeGeneration != generation || client->_closed || client->_sleepPaused) return;
         NSString *problem = nil;
         @synchronized (client) { problem = client->_startupProblem; }
         // A fatal line before the chain is up is WaterWall refusing the profile; starting it again would end the same way
@@ -509,7 +518,6 @@ static void SRPWWFailure(void *context, int code, const char *message) {
             else [client failWithReason:refused];
             return;
         }
-        NSString *reason = message ? @(message) : @"WaterWall runtime stopped";
         [client handleRuntimeFailure:[NSString stringWithFormat:@"%@ (%d)", reason, code]];
     });
 }
@@ -517,7 +525,9 @@ static void SRPWWFailure(void *context, int code, const char *message) {
 - (void)scheduleProbeSubmission {
     if (_closed || _probeSubmissionScheduled || _pendingProbePackets.count == 0) return;
     _probeSubmissionScheduled = YES;
+    NSUInteger run = _probeRun;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC), _worker, ^{
+        if (self->_probeRun != run) return;
         self->_probeSubmissionScheduled = NO;
         if (self->_closed || self->_pendingProbePackets.count == 0) return;
         NSData *packet = self->_pendingProbePackets.firstObject;
@@ -552,8 +562,10 @@ static void SRPWWFailure(void *context, int code, const char *message) {
     // A request already out keeps waiting: the chain may still be connecting on a slow network, and lwIP answers a
     // second SYN on this port without a SYN-ACK, which would leave no request to take the coming answer.
     if (!_probeHTTPStarted) [self submitProbePacket:SRPWWSynPacket(_tunnelAddress, _probeAddress, _probeTcpPort)];
+    NSUInteger run = _probeRun;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (_probeStage == 1 ? 1 : 5) * NSEC_PER_SEC), _worker, ^{
-        if ((self->_probeStage != 1 && self->_probeStage != 4) || self->_closed || self->_pendingProbePackets.count > 0) return;
+        if (self->_probeRun != run || (self->_probeStage != 1 && self->_probeStage != 4) ||
+            self->_closed || self->_pendingProbePackets.count > 0) return;
         if (self->_probeAttempts >= (self->_probeStage == 1 ? 15 : 3)) {
             if (self->_probeStage == 1) [self probeFailed:@"WaterWall TCP probe failed after fifteen attempts"];
             else [self healthProbeFailed:@"WaterWall TCP health probe failed"];
@@ -626,10 +638,12 @@ static void SRPWWFailure(void *context, int code, const char *message) {
 - (void)startHealthMonitor {
     if (_healthTimer || (!_probeTCP && !_probeUDP)) return;
     _healthTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _worker);
+    NSUInteger generation = _runtimeGeneration;
     // Check often, but probe only after 15 seconds without relayed payload.
     dispatch_source_set_timer(_healthTimer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, NSEC_PER_SEC);
     dispatch_source_set_event_handler(_healthTimer, ^{
-        if (self->_closed || self->_sleepPaused || !self->_up || self->_probeStage != 3) return;
+        if (self->_runtimeGeneration != generation || self->_closed ||
+            self->_sleepPaused || !self->_up || self->_probeStage != 3) return;
         NSTimeInterval age = NSProcessInfo.processInfo.systemUptime -
             atomic_load_explicit(&self->_lastOutputAt, memory_order_relaxed);
         if (age >= 0 && age < 15) return;
@@ -670,10 +684,11 @@ static void SRPWWFailure(void *context, int code, const char *message) {
     _probeTcpPort = arc4random_uniform(40000) + 20000;
     _probeHTTPStarted = NO;
     _probeRun++;
+    NSUInteger run = _probeRun;
     _probeTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _worker);
     dispatch_source_set_timer(_probeTimer, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), DISPATCH_TIME_FOREVER, 0);
     dispatch_source_set_event_handler(_probeTimer, ^{
-        [self probeFailed:@"WaterWall data-plane probe timed out"];
+        if (self->_probeRun == run) [self probeFailed:@"WaterWall data-plane probe timed out"];
     });
     dispatch_resume(_probeTimer);
     if (_probeTCP) {
@@ -692,7 +707,6 @@ static void SRPWWFailure(void *context, int code, const char *message) {
         _probeTimer = nil;
     }
     _probeStage = 6;
-    _failedAttempts = 0;
     if (_localProxy.length > 0 && _probeTCP) {
         SSLogM(@"WaterWall: the local %@ proxy on 127.0.0.1:%u answered through the chain",
                [_localProxy isEqualToString:@"socks5"] ? @"SOCKS5" : @"HTTP", _localProxyPort);
@@ -705,13 +719,31 @@ static void SRPWWFailure(void *context, int code, const char *message) {
     } else {
         SSLogM(@"WaterWall: no external data-plane probe required");
     }
+    [self applyProbedSettings];
+}
+
+- (void)applyProbedSettings {
+    if (_closed || _sleepPaused || _probeStage != 6 || _settingsInFlight) return;
+    _settingsInFlight = YES;
+    NSUInteger generation = _runtimeGeneration;
     void (^applied)(NSError *) = ^(NSError *error) {
         dispatch_async(self->_worker, ^{
+            self->_settingsInFlight = NO;
+            if (self->_runtimeGeneration != generation) {
+                // A replacement may already be ready. Only submit its settings after the old request completes.
+                [self applyProbedSettings];
+                return;
+            }
             if (self->_closed || self->_sleepPaused || self->_probeStage != 6) return;
             if (error != nil) {
                 [self handleRuntimeFailure:[NSString stringWithFormat:@"WaterWall network settings failed: %@",
                                             error.localizedDescription]];
                 return;
+            }
+            self->_failedAttempts = 0;
+            if (self->_startupTimer) {
+                dispatch_source_cancel(self->_startupTimer);
+                self->_startupTimer = nil;
             }
             self->_probeStage = 3;
             self->_up = YES;
@@ -829,6 +861,7 @@ static void SRPWWFailure(void *context, int code, const char *message) {
     if (self) {
         _worker = dispatch_queue_create("srp.waterwall", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(_worker, (__bridge const void *)self, (__bridge void *)self, NULL);
+        atomic_init(&_runtimeGeneration, 0);
         [self applyCandidate:[SRPWaterWallCandidate new]];
         _fallbacks = @[];
         _qualityInterval = 5;
@@ -946,6 +979,10 @@ static void SRPWWFailure(void *context, int code, const char *message) {
 }
 
 - (void)stopRuntimeLocked {
+    BOOL wasUp = _up;
+    _up = NO;
+    _runtimeReady = NO;
+    if (wasUp && !_closed && _reconnectingCallback) _reconnectingCallback();
     [self stopProbe];
     if (_startupTimer) {
         dispatch_source_cancel(_startupTimer);
@@ -956,13 +993,14 @@ static void SRPWWFailure(void *context, int code, const char *message) {
         if (result != 0) SSLogE(@"WaterWall: stop returned %d", result);
         _bridge = NULL;
     }
+    // Callbacks already queued by the joined bridge still carry its generation.
+    _runtimeGeneration++;
 }
 
 - (void)startRuntimeLocked {
     if (_closed || _sleepPaused) return;
     [self stopRuntimeLocked];
-    _up = NO;
-    _runtimeReady = NO;
+    _reconnectPending = NO;
     @synchronized (self) { _startupProblem = nil; }
     atomic_store_explicit(&_lastOutputAt, 0, memory_order_relaxed);
     if (_coreJSON.length == 0 || _nodesJSON.length == 0) {
@@ -990,9 +1028,10 @@ static void SRPWWFailure(void *context, int code, const char *message) {
         return;
     }
     _startupTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _worker);
+    NSUInteger generation = _runtimeGeneration;
     dispatch_source_set_timer(_startupTimer, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), DISPATCH_TIME_FOREVER, 0);
     dispatch_source_set_event_handler(_startupTimer, ^{
-        if (!self->_closed && !self->_sleepPaused && !self->_up) {
+        if (self->_runtimeGeneration == generation && !self->_closed && !self->_sleepPaused && !self->_up) {
             [self handleRuntimeFailure:@"WaterWall data-plane validation timed out"];
         }
     });
@@ -1002,7 +1041,6 @@ static void SRPWWFailure(void *context, int code, const char *message) {
 - (void)handleRuntimeFailure:(NSString *)reason {
     if (_closed || _sleepPaused || _reconnectPending) return;
     SSLogM(@"WaterWall: handling runtime failure: %@", reason);
-    _up = NO;
     [self stopRuntimeLocked];
     if (!_autoReconnect || !SSReconnectAttemptAllowed(_failedAttempts, _retryTimes)) {
         NSString *terminalReason = reason;
@@ -1021,7 +1059,9 @@ static void SRPWWFailure(void *context, int code, const char *message) {
         [self switchToCandidate:(_candidateIndex + 1) % _candidates.count];
         SSLogM(@"WaterWall: the next attempt uses %@", _profileName);
     }
+    NSUInteger generation = _runtimeGeneration;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), _worker, ^{
+        if (self->_runtimeGeneration != generation || !self->_reconnectPending) return;
         self->_reconnectPending = NO;
         if (!self->_closed && !self->_sleepPaused) [self startRuntimeLocked];
     });
@@ -1253,16 +1293,22 @@ static void SRPWWFailure(void *context, int code, const char *message) {
     _settingsCb = nil;
     _connectedCb = nil;
     _failureCb = nil;
+    _reconnectingCallback = nil;
 }
 
 - (void)pauseForSleep {
+    [self pauseForSleepWithCompletion:nil];
+}
+
+- (void)pauseForSleepWithCompletion:(dispatch_block_t)completion {
     dispatch_async(_worker, ^{
-        if (self->_onSleep == 2 || self->_closed) return;
-        SSLogM(@"WaterWall: device sleep: %@ the connection", self->_onSleep == 1 ? @"pausing" : @"closing");
-        self->_sleepPaused = YES;
-        self->_reconnectPending = NO;
-        self->_up = NO;
-        [self stopRuntimeLocked];
+        if (self->_onSleep != 2 && !self->_closed) {
+            SSLogM(@"WaterWall: device sleep: %@ the connection", self->_onSleep == 1 ? @"pausing" : @"closing");
+            self->_sleepPaused = YES;
+            self->_reconnectPending = NO;
+            [self stopRuntimeLocked];
+        }
+        if (completion) completion();
     });
 }
 

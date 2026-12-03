@@ -210,7 +210,6 @@ internal object SstpConnector {
     /** The PAC file's answer for [host], in its order (SSProxyResolver): throws with the iOS message when there is none. Blocking. */
     fun pacHops(profile: Profile, host: String, context: Context): List<Hop> {
         ConnectionLog.m("Proxy mode: Auto")
-        ConnectionLog.m("PAC URL: ${profile.pacUrl}")
         val url = runCatching { URL(profile.pacUrl.trim()) }.getOrNull()
         if (url == null || (url.protocol != "http" && url.protocol != "https") || url.host.isNullOrEmpty()) {
             throw SstpConnectFailure("Invalid PAC configuration (the PAC URL must be a http(s) URL)")

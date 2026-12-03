@@ -64,8 +64,10 @@ FOUNDATION_EXPORT NSString *const SRPWaterWallHintPacket;
 
 /// A file or saved profile, checked as an import is: nil with *error naming the node or reference at fault
 + (nullable NSDictionary *)documentWithJSON:(nullable NSString *)json error:(NSString * _Nullable * _Nullable)error;
-/// The checks of an import, on a document an edit made; nil when it may be kept
+/// Structural checks for a draft, so existing profiles can be repaired one edit at a time.
 + (nullable NSString *)validationErrorForDocument:(NSDictionary *)document;
+/// Checks a complete profile's structure and compatibility with the bundled WaterWall nodes.
++ (nullable NSString *)validationErrorForProfileDocument:(NSDictionary *)document;
 + (NSString *)JSONWithDocument:(NSDictionary *)document;
 /// A new profile's document: the connection hint alone, until a file is imported or nodes are inserted
 + (NSDictionary *)emptyDocument;
@@ -75,8 +77,7 @@ FOUNDATION_EXPORT NSString *const SRPWaterWallHintPacket;
 /// The nodes off that chain, such as the ones another node names in its settings (a Router's targets, the upload and
 /// download paths of a HalfDuplexClient): each branch from its first node along next.
 + (NSArray<NSDictionary *> *)branchNodesOfDocument:(NSDictionary *)document;
-/// The node types WaterWall/CMakeLists.txt builds into the app, without the input nodes SRP supplies itself; a profile
-/// with another type would only fail when it starts
+/// The node types WaterWall/CMakeLists.txt builds into the app, without the input nodes SRP supplies itself.
 @property (class, nonatomic, readonly) NSSet<NSString *> *includedNodeTypes;
 /// A profile saved for WaterWall 1.5 in the form WaterWall 1.6 takes: QuicClient lost carrier-mode, and QUIC over TCP
 /// has a UdpOverTcpClient node after it.

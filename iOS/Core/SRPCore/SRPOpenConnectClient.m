@@ -92,20 +92,17 @@ static void ocReconnected(void *privdata);
 
 #pragma mark - libopenconnect callbacks (run on library threads)
 
-/// libopenconnect's Debug lines print the server's cookies; it hides only the session cookie, while others (ocserv's
-/// webvpncontext) are session tokens too. A shared log keeps their names and loses their values.
+/// libopenconnect can print cookie values in HTTP diagnostics and malformed-cookie errors.
 static NSString *SRPOCMaskCookies(NSString *line) {
-    static NSRegularExpression *setCookie, *invalid;
+    static NSRegularExpression *cookies;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        setCookie = [NSRegularExpression regularExpressionWithPattern:@"(Set-Cookie: [^=;]+=)[^;<\\s][^;]*" options:0 error:nil];
-        invalid = [NSRegularExpression regularExpressionWithPattern:@"(Invalid cookie ')[^']*" options:0 error:nil];
+        cookies = [NSRegularExpression regularExpressionWithPattern:
+            @"(^[ \\t]*(?:[<>][ \\t]+)?(?:Set-)?Cookie2?[ \\t]*:|Invalid cookie offered:|Invalid cookie(?= '))[^\\r\\n]*"
+            options:NSRegularExpressionCaseInsensitive | NSRegularExpressionAnchorsMatchLines error:nil];
     });
-    if ([line rangeOfString:@"ookie"].location == NSNotFound) return line;
-    NSString *masked = [setCookie stringByReplacingMatchesInString:line options:0 range:NSMakeRange(0, line.length)
-                                                     withTemplate:@"$1<elided>"];
-    return [invalid stringByReplacingMatchesInString:masked options:0 range:NSMakeRange(0, masked.length)
-                                        withTemplate:@"$1<elided>"];
+    return [cookies stringByReplacingMatchesInString:line options:0 range:NSMakeRange(0, line.length)
+                                         withTemplate:@"$1 <elided>"];
 }
 
 /// A camouflage secret is a password of sorts, so the log shows only its length
