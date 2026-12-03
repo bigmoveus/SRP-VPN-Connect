@@ -6,7 +6,7 @@ Documentation version: 4
 
 ## Overview
 
-`HttpProxyClient` connects through an upstream HTTP/1.1 proxy. It is a Layer 4
+`HttpProxyClient` sends HTTP/1.1 requests to an upstream proxy. It is a Layer 4
 middle node with two modes:
 
 - **`connect` (default):** opens a CONNECT tunnel to the target, then carries an
@@ -396,8 +396,9 @@ Both modes remain active for the lifetime of the line: CONNECT retains its
 configured idle deadline after negotiation, and HTTP mode also retains body
 framing and completion duties. Permanent bypass would discard those obligations.
 
-Both modes require an HTTP/1.1 final 2xx response and consume up to 32
-informational responses internally. HTTP/1.0, `101`/Upgrade, non-2xx finals
+CONNECT accepts HTTP/1.0 and HTTP/1.1 proxy responses. HTTP mode requires
+HTTP/1.1, including for HEAD. Both modes require a final 2xx response and
+consume up to 32 informational responses internally. `101`/Upgrade, non-2xx finals
 (including `407` and redirects), malformed framing, truncation, and exceeded
 limits close the line. Proxy response headers and error bodies are not delivered
 to the application.

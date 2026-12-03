@@ -25,8 +25,8 @@ void ptcLinestateInitialize(ptc_lstate_t *ls, tunnel_t *t, line_t *l, ptc_line_k
     }
     else if (kind == kPtcLineKindUdp)
     {
-        ls->udp_pcb     = pcb;
-        ls->udp_pending = bufferqueueCreate(8);
+        ls->udp_pcb = pcb;
+        bufferqueueInitEmpty(&ls->udp_startup);
     }
 
     ptcOwnedLineRegister(ls);
@@ -100,8 +100,7 @@ void ptcLinestateDestroy(ptc_lstate_t *ls)
     }
     else if (ls->kind == kPtcLineKindUdp)
     {
-        bufferqueueDestroy(&ls->udp_pending);
-        ls->udp_pending_bytes = 0;
+        bufferqueueDestroy(&ls->udp_startup);
     }
 
 #ifdef DEBUG

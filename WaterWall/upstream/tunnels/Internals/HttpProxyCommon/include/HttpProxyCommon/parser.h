@@ -83,7 +83,7 @@ int hpsBodyStep(hps_body_t *body, const unsigned char *data, size_t len, bool de
 bool hpAsciiEqual(const char *a, const char *b);
 bool hpHeaderIsHop(const hps_header_t *header, const char *name);
 
-/* Client admission is HTTP/1.1 only; the server entry retains HTTP/1.0. */
+/* CONNECT accepts HTTP/1.0 and HTTP/1.1 responses. Ordinary and HEAD require HTTP/1.1. */
 typedef enum hp_response_context_e
 {
     kHpResponseOrdinary,

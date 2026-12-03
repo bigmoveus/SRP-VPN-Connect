@@ -16,7 +16,7 @@ void ptcTunnelDownStreamResume(tunnel_t *t, line_t *l)
 
     if (ls->kind == kPtcLineKindUdp)
     {
-        ptcFlushInitialUdp(t, l);
+        ptcResumeInitialUdp(t, l, ls);
         return;
     }
     if (ls->kind != kPtcLineKindTcp || ls->read_paused_len == 0)
