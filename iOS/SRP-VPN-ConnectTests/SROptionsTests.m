@@ -1052,6 +1052,31 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
     }
 }
 
+- (void)testWaterWallStandaloneResolverTracksDNSBranch {
+    NSDictionary *connectorSettings = @{@"address": @"dest_context->address", @"port": @"dest_context->port"};
+    NSDictionary *dns = @{@"name": @"dns", @"type": @"TcpUdpConnector", @"settings": connectorSettings};
+    NSDictionary *document = SRPWWDocumentWithNodes(@[
+        @{@"name": @"input", @"type": @"HintConnectionIN", @"next": @"resolve"},
+        @{@"name": @"resolve", @"type": @"DomainResolver", @"next": @"app",
+          @"settings": @{@"mode": @"chain", @"servers": @[@"192.0.2.53"], @"dns-next": @"dns"}},
+        @{@"name": @"app", @"type": @"TcpUdpConnector", @"settings": connectorSettings},
+        dns
+    ]);
+    XCTAssertNil([SRPWaterWallNodeChain validationErrorForDocument:document]);
+
+    NSMutableDictionary *renamed = [dns mutableCopy];
+    renamed[@"name"] = @"dns-out";
+    NSDictionary *edited = [SRPWaterWallNodeChain document:document replacingNodeNamed:@"dns" withNode:renamed];
+    NSDictionary *resolver = [self waterWallNodesByName:edited[@"nodes"]][@"resolve"];
+    XCTAssertEqualObjects(resolver[@"settings"][@"dns-next"], @"dns-out");
+    XCTAssertEqualObjects(resolver[@"next"], @"app");
+    XCTAssertNil([SRPWaterWallNodeChain validationErrorForDocument:edited]);
+
+    NSDictionary *missing = [SRPWaterWallNodeChain document:edited deletingNodeNamed:@"dns-out"];
+    XCTAssertEqualObjects([SRPWaterWallNodeChain validationErrorForDocument:missing],
+                          @"Node \"resolve\" names \"dns-out\" as its dns-next, but no node has that name.");
+}
+
 // A profile is checked against the node types WaterWall/CMakeLists.txt builds into the app
 - (void)testWaterWallNodeTypesAreTheOnesOfTheBuild {
     NSString *path = [[@(__FILE__) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"../../WaterWall/CMakeLists.txt"];

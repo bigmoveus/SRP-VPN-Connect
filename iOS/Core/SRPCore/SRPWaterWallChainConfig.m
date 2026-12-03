@@ -1359,9 +1359,7 @@ static NSDictionary *SRPWWDocumentWithNodes(NSDictionary *document, NSArray *nod
     return result;
 }
 
-// The nodes a node names in its settings: a Router's targets, the two paths of a HalfDuplexClient and the DNS chain of
-// dns-behaviour. rename gets each name with the setting that holds it; the node comes back with the names
-// rename returned.
+// Visit node names in settings so validation and renaming follow the same links.
 static NSDictionary *SRPWWNodeWithReferences(NSDictionary *node, NSString *(^rename)(NSString *name, NSString *setting)) {
     NSDictionary *settings = [node[@"settings"] isKindOfClass:NSDictionary.class] ? node[@"settings"] : nil;
     NSMutableDictionary *changed = [settings mutableCopy];
@@ -1380,6 +1378,9 @@ static NSDictionary *SRPWWNodeWithReferences(NSDictionary *node, NSString *(^ren
             [rules addObject:copy ?: rule];
         }
         changed[@"rules"] = rules;
+    }
+    if ([node[@"type"] isEqual:@"DomainResolver"]) {
+        changed[@"dns-next"] = renamed(settings[@"dns-next"], @"dns-next");
     }
     if ([settings[@"dns-behaviour"] isKindOfClass:NSDictionary.class]) {
         NSMutableDictionary *behaviour = [settings[@"dns-behaviour"] mutableCopy];
