@@ -53,6 +53,7 @@
     NSUInteger _probeRun;
     uint64_t _lastReceivedBytes;
     BOOL _runtimeReady;
+    NSSet<NSString *> *_logSecrets; // immutable while this native runtime is running
     NSString *_startupProblem;   // WaterWall's first fatal line since the runtime started; guarded by @synchronized (self)
 }
 @property (nonatomic) NSTimeInterval lastOutputAt;
@@ -73,6 +74,37 @@
         _dnsServers = @[@"1.1.1.1", @"1.0.0.1"];
     }
     return self;
+}
+
+- (void)configureProbesForNodes:(NSArray<NSDictionary *> *)nodes options:(NSDictionary *)options fakeDNS:(BOOL)fakeDNS {
+    NSArray *applications = @[@"VlessClient", @"VmessClient", @"TrojanClient", @"Socks5Client"];
+    BOOL probeTCP = YES;
+    BOOL probeUDP = YES;
+    for (NSDictionary *node in nodes) {
+        NSString *type = node[@"type"];
+        if ([type isEqual:@"HttpProxyClient"]) probeUDP = NO;
+        if (![applications containsObject:type]) continue;
+        id value = node[@"settings"][@"protocol"] ?: node[@"settings"][@"proto"];
+        NSString *protocol = [value isKindOfClass:NSString.class] ? [value lowercaseString] : nil;
+        if ([protocol isEqual:@"tcp"] || [protocol isEqual:@"connect"]) probeUDP = NO;
+        if ([protocol isEqual:@"udp"] || [protocol isEqual:@"udp-associate"]) probeTCP = NO;
+    }
+    // A UDP-only application can carry its datagrams over a TCP connection to the server.
+    // For dual-protocol applications retain the existing optional UDP check on combined carriers.
+    if (probeTCP && nodes.count && ![nodes.lastObject[@"type"] isEqual:@"TcpUdpConnector"]) probeUDP = NO;
+    self.probeTCP = probeTCP;
+    self.probeUDP = probeUDP;
+    self.probeAddress = [options[@"ww_probe_ip"] length] ? options[@"ww_probe_ip"] : @"1.1.1.1";
+    self.dnsProbeAddress = [options[@"ww_dns_probe_ip"] length] ? options[@"ww_dns_probe_ip"] : self.probeAddress;
+    if (fakeDNS) {
+        self.dnsServers = @[@"198.18.0.2"];
+        if (probeTCP) {
+            // The HTTP response already validates the external path before the fake DNS check.
+            self.dnsProbeAddress = self.dnsServers.firstObject;
+        } else if ([self.dnsProbeAddress isEqual:self.dnsServers.firstObject]) {
+            self.dnsProbeAddress = [self.probeAddress isEqual:self.dnsServers.firstObject] ? @"1.1.1.1" : self.probeAddress;
+        }
+    }
 }
 
 @end
@@ -387,50 +419,67 @@ static void SRPWWPacket(void *context, const uint8_t *packet, size_t length) {
 }
 
 static NSString *SRPWWNativeLogPath(void) {
-    NSURL *container = [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:@"group.tr.com.srp.vpn"];
-    NSString *directory = [(container ? container.path : NSHomeDirectory()) stringByAppendingPathComponent:@"Library"];
-    [NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
-    return [directory stringByAppendingPathComponent:@"ww-native-current.log"];
+    return [[SRPConnectionLogURL() URLByDeletingLastPathComponent]
+            URLByAppendingPathComponent:@"ww-native-current.log"].path;
+}
+
+// Native validation can quote a setting. Remove configured credential values even when the
+// native message does not label them, including values nested in users or custom headers.
+static void SRPWWCollectLogSecrets(id value, BOOL private, NSMutableSet<NSString *> *secrets) {
+    if ([value isKindOfClass:NSDictionary.class]) {
+        for (NSString *key in value) {
+            NSString *field = key.lowercaseString;
+            BOOL sensitive = private || [field isEqual:@"id"] || [field isEqual:@"salt"] ||
+                [field containsString:@"key"] || [field containsString:@"uuid"] || [field containsString:@"pass"] ||
+                [field containsString:@"secret"] || [field containsString:@"token"] || [field containsString:@"auth"] ||
+                [field containsString:@"header"] || [field containsString:@"user"] || [field containsString:@"cookie"];
+            SRPWWCollectLogSecrets(value[key], sensitive, secrets);
+        }
+    } else if ([value isKindOfClass:NSArray.class]) {
+        for (id item in value) SRPWWCollectLogSecrets(item, private, secrets);
+    } else if (private && [value isKindOfClass:NSString.class] && [value length] > 0) {
+        [secrets addObject:value];
+    }
+}
+
+static NSString *SRPWWSafeNativeLogLine(const char *message, size_t length, NSSet<NSString *> *secrets) {
+    while (length && (message[length - 1] == '\n' || message[length - 1] == '\r')) --length;
+    if (!length || length > 64 * 1024) return nil;
+    NSString *line = [[NSString alloc] initWithBytes:message length:length encoding:NSUTF8StringEncoding];
+    if (!line || [line rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return nil;
+    // LoggerTunnel in log mode dumps whole packets as hex (including credentials).
+    for (NSString *prefix in @[@"LoggerTunnel[", @"Authorization:", @"Cookie:", @"-----BEGIN "]) {
+        if ([line rangeOfString:prefix options:NSCaseInsensitiveSearch].location != NSNotFound) return nil;
+    }
+    for (NSString *secret in secrets) {
+        if ([line containsString:secret]) return @"[private diagnostic omitted]";
+    }
+    return line;
 }
 
 static void SRPWWLog(void *context, int level, const char *message, size_t length) {
     SRPWaterWallClient *client = (__bridge SRPWaterWallClient *)context;
-    if (client != nil && message != NULL && strstr(message, " FATAL ") != NULL) {
-        @autoreleasepool {
-            // The first fatal line says why the chain did not start; the ones after it follow from it
-            NSString *line = [[NSString alloc] initWithBytes:message length:length encoding:NSUTF8StringEncoding];
-            NSRange fatal = line ? [line rangeOfString:@" FATAL "] : NSMakeRange(NSNotFound, 0);
-            if (fatal.location != NSNotFound) {
-                @synchronized (client) {
-                    if (client->_startupProblem == nil) {
-                        client->_startupProblem = [[line substringFromIndex:NSMaxRange(fatal)]
-                                                   stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-                    }
-                }
-            }
-        }
-    }
-    if (!client.liveDiagnostics) return;
+    if (!client || !message) return;
     @autoreleasepool {
-        if (message == NULL) return;
-        // A debug-level diagnostic run keeps every line; otherwise only errors and known flow events.
-        if (level < 4 && client.logLevel < 2) {
-            static const char *const prefixes[] = {
-                "VmessClient:", "TcpConnector: received close", "PacketsToConnection: closing flow",
-                "PacketsToConnection: closing TCP flow",
-            };
-            BOOL keep = NO;
-            for (NSUInteger index = 0; index < sizeof(prefixes) / sizeof(prefixes[0]); index++) {
-                if (strstr(message, prefixes[index]) != NULL) {
-                    keep = YES;
-                    break;
-                }
+        NSString *line = SRPWWSafeNativeLogLine(message, length, client->_logSecrets);
+        if (level == 5) { // WaterWall LOG_LEVEL_FATAL
+            NSRange fatal = line ? [line rangeOfString:@" FATAL "] : NSMakeRange(NSNotFound, 0);
+            NSString *reason = fatal.location != NSNotFound ? [line substringFromIndex:NSMaxRange(fatal)] :
+                               (line ?: @"WaterWall reported a fatal error.");
+            @synchronized (client) {
+                if (!client->_startupProblem) client->_startupProblem = reason;
             }
-            if (!keep) return;
         }
+        if (!line) return;
+        SSLogMessage(@"[WaterWall native] %@", line);
+        if (!client.liveDiagnostics) return;
+        if (level < 4 && client.logLevel < SSLogLevelDebug &&
+            ![line containsString:@"VmessClient:"] && ![line containsString:@"TcpConnector: received close"] &&
+            ![line containsString:@"PacketsToConnection: closing flow"] &&
+            ![line containsString:@"PacketsToConnection: closing TCP flow"]) return;
         FILE *file = fopen(SRPWWNativeLogPath().fileSystemRepresentation, "a");
         if (file != NULL) {
-            fprintf(file, "%.*s\n", (int)length, message);
+            fprintf(file, "%s\n", line.UTF8String);
             fclose(file);
         }
     }
@@ -447,7 +496,7 @@ static void SRPWWReady(void *context) {
 
 static void SRPWWFailure(void *context, int code, const char *message) {
     SRPWaterWallClient *client = (__bridge SRPWaterWallClient *)context;
-    NSLog(@"WaterWall: native runtime exited with code %d", code);
+    SSLogM(@"WaterWall: native runtime exited with code %d", code);
     dispatch_async(client->_worker, ^{
         if (client->_closed || client->_sleepPaused) return;
         NSString *problem = nil;
@@ -559,9 +608,12 @@ static void SRPWWFailure(void *context, int code, const char *message) {
 - (void)sendDnsProbe {
     if (_closed || _pendingProbePackets.count > 0 || (_probeStage != 2 && _probeStage != 5)) return;
     _probeAttempts++;
+    uint16_t identifier = _probeDnsId;
+    NSUInteger run = _probeRun;
     [self submitProbePacket:SRPWWDnsPacket(_tunnelAddress, _probeDnsId, _dnsProbeAddress)];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), _worker, ^{
-        if ((self->_probeStage != 2 && self->_probeStage != 5) || self->_closed || self->_pendingProbePackets.count > 0) return;
+        if (self->_probeRun != run || self->_probeDnsId != identifier ||
+            (self->_probeStage != 2 && self->_probeStage != 5) || self->_closed || self->_pendingProbePackets.count > 0) return;
         if (self->_probeAttempts >= (self->_probeStage == 2 ? 5 : 3)) {
             if (self->_probeStage == 2) [self probeFailed:@"WaterWall UDP/DNS probe failed after five attempts"];
             else [self healthProbeFailed:@"WaterWall UDP/DNS health probe failed"];
@@ -583,6 +635,7 @@ static void SRPWWFailure(void *context, int code, const char *message) {
         if (age >= 0 && age < 15) return;
         self->_probeStage = self->_probeTCP ? 4 : 5;
         self->_probeAttempts = 0;
+        self->_probeDnsId = arc4random_uniform(65535) + 1;
         self->_probeTcpPort = arc4random_uniform(40000) + 20000;
         self->_probeHTTPStarted = NO;
         if (self->_probeTCP) [self sendTcpProbe];
@@ -610,7 +663,7 @@ static void SRPWWFailure(void *context, int code, const char *message) {
 }
 
 - (void)beginDataPlaneProbe {
-    NSLog(@"WaterWall: native chain ready; starting data-plane probe");
+    SSLogM(@"WaterWall: native chain ready; starting data-plane probe");
     _probeStage = _probeTCP ? 1 : 2;
     _probeAttempts = 0;
     _probeDnsId = arc4random_uniform(65535) + 1;
@@ -764,6 +817,7 @@ static void SRPWWFailure(void *context, int code, const char *message) {
         uint16_t answers = (udp[14] << 8) | udp[15];
         if (sourcePort == 53 && destinationPort == 12353 && identifier == _probeDnsId &&
             (flags & 0x8000) != 0 && (flags & 0x000f) == 0 && answers > 0) {
+            if (!_probeTCP) self.lastOutputAt = NSProcessInfo.processInfo.systemUptime;
             if (_probeStage == 5) [self finishHealthCheck];
             else [self finishProbe];
         }
@@ -926,8 +980,10 @@ static void SRPWWFailure(void *context, int code, const char *message) {
         .failure = SRPWWFailure,
         .context = (__bridge void *)self,
     };
-    NSLog(@"WaterWall native log path: %@", SRPWWNativeLogPath());
-    SRPWWLog(NULL, 0, "WaterWall native logging started", 32);
+    NSMutableSet *secrets = [NSMutableSet new];
+    NSData *graph = [_nodesJSON dataUsingEncoding:NSUTF8StringEncoding];
+    SRPWWCollectLogSecrets([NSJSONSerialization JSONObjectWithData:graph options:0 error:NULL], NO, secrets);
+    _logSecrets = [secrets copy];
     _bridge = SRPWaterWallBridgeStart(&config, &callbacks);
     if (_bridge == NULL) {
         [self failWithReason:@"WaterWall could not start (invalid configuration or another session is active)"];
@@ -945,7 +1001,6 @@ static void SRPWWFailure(void *context, int code, const char *message) {
 
 - (void)handleRuntimeFailure:(NSString *)reason {
     if (_closed || _sleepPaused || _reconnectPending) return;
-    NSLog(@"WaterWall: handling runtime failure: %@", reason);
     SSLogM(@"WaterWall: handling runtime failure: %@", reason);
     _up = NO;
     [self stopRuntimeLocked];

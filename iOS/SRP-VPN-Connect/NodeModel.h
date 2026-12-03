@@ -50,6 +50,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// OpenVPN: full text of the imported .ovpn profile (inline keys)
 @property (nonatomic,copy,nullable) NSString * ovpnProfile;
+@property (nonatomic,copy,nullable) NSString * ovpnProfileRef;
 /// OpenVPN stunnel (outer TLS) transport: OpenVPN TCP inside TLS to the
 /// server's stunnel listener (default OFF)
 @property (nonatomic,assign) BOOL ovpnStunnelEnabled;
@@ -100,6 +101,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Forgets the WireGuard keys and settings, so that another protocol does not use them.
 -(void)clearWireGuardSettings;
+-(void)replaceContentsWithProfile:(NodeModel *)profile;
 /// Server and Port of a WaterWall profile follow its chain (the address of its last connector) for the home screen,
 /// the latency test and Auto Switch; a chain without a server of its own leaves them empty
 -(void)syncWaterWallServer;

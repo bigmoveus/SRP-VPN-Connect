@@ -98,6 +98,8 @@
 		A10000000000000000000031 /* SRPWaterWallChainConfig.m in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000023 /* SRPWaterWallChainConfig.m */; };
 		A10000000000000000000032 /* SRPWaterWallChainConfig.m in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000023 /* SRPWaterWallChainConfig.m */; };
 		BB0005622B70000600000001 /* SRPLogViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = BB0005612B70000600000001 /* SRPLogViewController.m */; };
+		BB0005642B70000600000001 /* SSLog.m in Sources */ = {isa = PBXBuildFile; fileRef = BB0005632B70000600000001 /* SSLog.m */; };
+		BB0005652B70000600000001 /* SSLog.m in Sources */ = {isa = PBXBuildFile; fileRef = BB0005632B70000600000001 /* SSLog.m */; };
 		BC96C882A4820248ED605093 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 41E269C83042C08898EEAD87 /* Security.framework */; };
 		E01E31D0CBD6E690C158E7C1 /* libPods-SRP-VPN-Connect.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 12FDBF300B99AF40C37CB6A9 /* libPods-SRP-VPN-Connect.a */; };
 		A20000000000000000000014 /* SRPParser.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9C862A222B4E9B1200945639 /* SRPParser.framework */; };
@@ -233,6 +235,7 @@
 		A10000000000000000000023 /* SRPWaterWallChainConfig.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ../Core/SRPCore/SRPWaterWallChainConfig.m; sourceTree = "<group>"; };
 		BB0005602B70000600000001 /* SRPLogViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SRPLogViewController.h; sourceTree = "<group>"; };
 		BB0005612B70000600000001 /* SRPLogViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SRPLogViewController.m; sourceTree = "<group>"; };
+		BB0005632B70000600000001 /* SSLog.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ../Core/SRPCore/SSLog.m; sourceTree = "<group>"; };
 		D81773DC6B67D411988FC220 /* SRPWGConfigViewController.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = SRPWGConfigViewController.m; sourceTree = "<group>"; };
 		E8A7C76C71B51AFB20ECAA56 /* Pods-SRP-VPN-Connect.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-SRP-VPN-Connect.debug.xcconfig"; path = "Target Support Files/Pods-SRP-VPN-Connect/Pods-SRP-VPN-Connect.debug.xcconfig"; sourceTree = "<group>"; };
 		F709E90AACDD1C62994D3124 /* SRPWGConfigViewController.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = SRPWGConfigViewController.h; sourceTree = "<group>"; };
@@ -357,6 +360,7 @@
 				BB0005022B70000600000001 /* SRPCertificateViewController.m */,
 				BB0005602B70000600000001 /* SRPLogViewController.h */,
 				BB0005612B70000600000001 /* SRPLogViewController.m */,
+				BB0005632B70000600000001 /* SSLog.m */,
 				BB0005032B70000600000001 /* SRPCertificateStore.h */,
 				BB0005042B70000600000001 /* SRPCertificateStore.m */,
 				BB0000E32B70000100000001 /* SRPEapConfig.m */,
@@ -675,6 +679,7 @@
 				BB0005112B70000600000001 /* SRPCertificateViewController.m in Sources */,
 				BB0005122B70000600000001 /* SRPCertificateStore.m in Sources */,
 				BB0005622B70000600000001 /* SRPLogViewController.m in Sources */,
+				BB0005642B70000600000001 /* SSLog.m in Sources */,
 				0B3AA8A7E9A42551B04A1954 /* SRPSEMethodViewController.m in Sources */,
 				6296CA7891B2B7AB6369B903 /* SRPOCServerTypeViewController.m in Sources */,
 				305C655B1A052C57C3DA16E0 /* SRPProtocolViewController.m in Sources */,
@@ -707,6 +712,7 @@
 				BB0005422B70000600000001 /* SRProxySupportTests.m in Sources */,
 				BB0005432B70000600000001 /* SSProxySupport.m in Sources */,
 				BB0005522B70000600000001 /* SROptionsTests.m in Sources */,
+				BB0005652B70000600000001 /* SSLog.m in Sources */,
 				A20000000000000000000012 /* SRPProfileLatencyTester.m in Sources */,
 				BB0005532B70000600000001 /* SSNetOptions.m in Sources */,
 				A10000000000000000000031 /* SRPWaterWallChainConfig.m in Sources */,

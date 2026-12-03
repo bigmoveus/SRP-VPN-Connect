@@ -1,5 +1,4 @@
 //  Rewritten: code-only grouped settings UI (iOS Settings style).
-//  Public API unchanged: t_modal / backModal / createNodeBackResult:.
 
 #import "CreateVC.h"
 #import "NodeModel.h"
@@ -1803,8 +1802,13 @@ static const NSInteger kFieldAetherLicense = 33;
         self.modal.port = @"443";
     }
     // Password is pushed to Keychain by CheckConnectData/userNodeData on persist.
-    if (self.backModal) {
-        self.backModal(self.modal);
+    if (self.backModal && !self.backModal(self.modal)) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Couldn’t Save Profile"
+            message:@"The profile or its credentials could not be saved. Your edits are still open."
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
     }
     [self onCancel];
 }

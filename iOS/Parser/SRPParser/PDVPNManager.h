@@ -12,7 +12,8 @@ typedef void(^YDDownloadProgress)(int64_t downloadSpeed, BOOL isDone);
 typedef void(^YDUploadProgress)(int64_t uploadSpeed, BOOL isDone);
 
 
-typedef void(^YDUnsafeAuthResponse)(BOOL go);
+/// Returns YES when this request is still current and the caller accepted it.
+typedef BOOL(^YDUnsafeAuthResponse)(BOOL go);
 
 typedef void(^YDUnsafeAuthRequest)(YDUnsafeAuthResponse response);
 
@@ -52,6 +53,9 @@ typedef enum : NSUInteger {
 /// Set the app group ID used for app<->extension communication. Both processes must call this; the app should call it at launch
 /// - Parameter groupId: group ID
 +(void)setGroupID:(NSString *)groupId;
+
+/// Credential accounts still referenced by installed VPN configurations. A load failure returns nil.
++ (void)loadInstalledCredentialReferences:(void (^)(NSSet<NSString *> * _Nullable references))completion;
 
 /// Manager
 +(instancetype)sharedManager;

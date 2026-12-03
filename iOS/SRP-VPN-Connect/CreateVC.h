@@ -5,7 +5,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class NodeModel;
 
-typedef void (^backNodeModal)(NodeModel*modal);
+typedef BOOL (^backNodeModal)(NodeModel*modal);
 
 @interface CreateVC : UIViewController
 

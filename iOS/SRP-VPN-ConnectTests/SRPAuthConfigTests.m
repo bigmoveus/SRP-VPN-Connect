@@ -120,6 +120,106 @@
 
 #pragma mark - 3. Layer separation invariants
 
+- (void)testOpenVPNImportMigratesToAReferenceAndIsRemovedWithItsProfile {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSArray *before = [defaults arrayForKey:@"nodeArray"];
+    NSString *profile = @"client\nremote vpn.example 1194\n<key>TEST-KEY</key>";
+    __block NSString *reference = nil;
+    __block BOOL installed = YES;
+    userNodeData *store = userNodeData.shareInstance;
+    SRPLoadInstalledReferences previousLoader = store.loadInstalledReferences;
+    NSSet *previousPending = [NSSet setWithArray:[defaults arrayForKey:@"SRPRetiredCredentialKeys"] ?: @[]];
+    store.loadInstalledReferences = ^(void (^completion)(NSSet<NSString *> *)) {
+        completion(installed && reference ? [previousPending setByAddingObject:reference] : previousPending);
+    };
+    @try {
+        [defaults setObject:@[@{@"type": @"openvpn", @"ovpn_profile": profile}] forKey:@"nodeArray"];
+        NodeModel *loaded = [userNodeData shareInstance].nodeArray.firstObject;
+        NSDictionary *row = [defaults arrayForKey:@"nodeArray"].firstObject;
+        reference = row[@"ovpn_profile_ref"];
+        XCTAssertNil(row[@"ovpn_profile"]);
+        XCTAssertEqualObjects([SRPKeychain passwordForKey:reference], profile);
+        NSDictionary *connect = [CheckConnectData checkConnectParmer:loaded];
+        XCTAssertNil(connect[@"ovpn_profile"]);
+        XCTAssertEqualObjects(connect[@"ovpn_profile_ref"], reference);
+        XCTAssertEqualObjects([CheckConnectData getModalForDic:row].ovpnProfile, profile);
+        XCTAssertTrue([[userNodeData shareInstance] saveProfiles:@[]]);
+        XCTAssertEqualObjects([SRPKeychain passwordForKey:reference], profile, @"Settings can still start the installed VPN");
+        installed = NO;
+        [store retryRetiredCredentials];
+        XCTAssertNil([SRPKeychain passwordForKey:reference]);
+    } @finally {
+        store.loadInstalledReferences = previousLoader;
+        if (reference) [SRPKeychain deletePasswordForKey:reference];
+        if (before) [defaults setObject:before forKey:@"nodeArray"];
+        else [defaults removeObjectForKey:@"nodeArray"];
+    }
+}
+
+- (void)testFailedProfileListSaveKeepsOldCredentialsAndOpaqueRows {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSArray *previous = [defaults arrayForKey:@"nodeArray"];
+    NSString *oldKey = NSUUID.UUID.UUIDString;
+    NSDictionary *old = @{@"type": @"sstp", @"node_id": @"edited", @"password_key": oldKey};
+    NSDictionary *opaque = @{@"type": @"future-protocol", @"node_id": @"opaque", @"extra": @[@"preserve-me"]};
+    NSString *newKey = nil;
+    @try {
+        XCTAssertTrue([SRPKeychain setPassword:@"old password" forKey:oldKey]);
+        [defaults setObject:@[opaque, old] forKey:@"nodeArray"];
+        NodeModel *edited = [userNodeData shareInstance].nodeArray.firstObject;
+        edited.password = @"changed password";
+        NodeModel *unavailable = [CheckConnectData getModalForDic:@{@"type": @"waterwall", @"ww_preset": @"vless-tls",
+            @"ww_secret_ref": NSUUID.UUID.UUIDString}];
+        XCTAssertFalse([[userNodeData shareInstance] saveProfiles:@[edited, unavailable]]);
+        XCTAssertEqualObjects([defaults arrayForKey:@"nodeArray"], (@[opaque, old]));
+        XCTAssertEqualObjects([SRPKeychain passwordForKey:oldKey], @"old password");
+        XCTAssertEqualObjects(edited.passwordKey, oldKey);
+
+        XCTAssertTrue([[userNodeData shareInstance] saveProfiles:@[edited]]);
+        NSArray *saved = [defaults arrayForKey:@"nodeArray"];
+        XCTAssertEqualObjects(saved.firstObject, opaque);
+        newKey = saved.lastObject[@"password_key"];
+        XCTAssertNotEqualObjects(newKey, oldKey);
+        XCTAssertEqualObjects(edited.passwordKey, newKey);
+        XCTAssertEqualObjects([SRPKeychain passwordForKey:newKey], @"changed password");
+        XCTAssertTrue([[userNodeData shareInstance] saveProfiles:@[edited]]);
+        XCTAssertEqualObjects(edited.passwordKey, newKey);
+    } @finally {
+        if (newKey) [SRPKeychain deletePasswordForKey:newKey];
+        [SRPKeychain deletePasswordForKey:oldKey];
+        if (previous) [defaults setObject:previous forKey:@"nodeArray"];
+        else [defaults removeObjectForKey:@"nodeArray"];
+    }
+}
+
+- (void)testWaterWallMigrationRetriesWhenALegacySecretIsUnavailable {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSArray *before = [defaults arrayForKey:@"nodeArray"];
+    NSString *oldKey = NSUUID.UUID.UUIDString;
+    NSString *uuid = @"00112233-4455-6677-8899-aabbccddeeff";
+    NSDictionary *legacy = @{@"type": @"waterwall", @"ww_preset": @"vless-tls", @"address": @"vpn.example",
+                             @"port": @"443", @"ww_secret_ref": oldKey};
+    NSString *newKey = nil;
+    @try {
+        [defaults setObject:@[legacy] forKey:@"nodeArray"];
+        NSArray *profiles = [userNodeData shareInstance].nodeArray;
+        XCTAssertFalse([[userNodeData shareInstance] saveProfiles:profiles]);
+        XCTAssertEqualObjects([defaults arrayForKey:@"nodeArray"].firstObject, legacy);
+        XCTAssertTrue([SRPKeychain setPassword:uuid forKey:oldKey]);
+        NodeModel *migrated = [userNodeData shareInstance].nodeArray.firstObject;
+        newKey = [defaults arrayForKey:@"nodeArray"].firstObject[@"ww_chain_ref"];
+        XCTAssertTrue([[SRPKeychain passwordForKey:newKey] containsString:uuid]);
+        XCTAssertEqualObjects(migrated.waterwallChainRef, newKey);
+        XCTAssertTrue(![SRPKeychain passwordForKey:oldKey] ||
+                      [[defaults arrayForKey:@"SRPRetiredCredentialKeys"] containsObject:oldKey]);
+    } @finally {
+        [SRPKeychain deletePasswordForKey:oldKey];
+        if (newKey) [SRPKeychain deletePasswordForKey:newKey];
+        if (before) [defaults setObject:before forKey:@"nodeArray"];
+        else [defaults removeObjectForKey:@"nodeArray"];
+    }
+}
+
 - (void)testDirectPapIsNotTtlsPap {
     NodeModel *m = [NodeModel new];
     m.server = @"vpn.example.com";

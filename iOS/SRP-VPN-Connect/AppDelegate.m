@@ -3,6 +3,7 @@
 #import <SRPCore/SRPGeoIPDatabase.h>
 #import <IQKeyboardManager.h>
 #import <SRPParser/SRPParser.h>
+#import "userNodeData.h"
 
 @interface AppDelegate ()
 
@@ -15,6 +16,13 @@
     // Override point for customization after application launch.
 
     [PDVPNManager setGroupID:@"group.tr.com.srp.vpn"];
+    userNodeData *profiles = [userNodeData shareInstance];
+    profiles.loadInstalledReferences = ^(void (^completion)(NSSet<NSString *> *)) {
+        [PDVPNManager loadInstalledCredentialReferences:completion];
+    };
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(installedVPNConfigurationDidChange:)
+                                              name:@"SRPInstalledVPNConfigurationDidChange" object:nil];
+    [profiles retryRetiredCredentials];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSError *error = nil;
         if (![SRPGeoIPDatabase.sharedDatabase installBundledDatabaseIfNeeded:&error]) {
@@ -34,6 +42,10 @@
 
 
 #pragma mark - UISceneSession lifecycle
+
+- (void)installedVPNConfigurationDidChange:(NSNotification *)notification {
+    [[userNodeData shareInstance] retryRetiredCredentials];
+}
 
 
 - (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession options:(UISceneConnectionOptions *)options {
