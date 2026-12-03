@@ -869,7 +869,7 @@ object ChainConfig {
         return null
     }
 
-    /** PacketsToConnection's fake DNS: lookups get placeholder addresses, so the connection carries the name to the server */
+    /** Fake DNS returns placeholder addresses so PacketsToConnection can pass the hostname into the chain. */
     fun fakeDnsSettings(): Map<String, Any?> = linkedMapOf("enabled" to true, "address" to "198.18.0.2", "port" to 53L, "network" to "100.64.0.0",
         "netmask" to "255.192.0.0", "cache-size" to 10000L, "ttl" to 60L)
 

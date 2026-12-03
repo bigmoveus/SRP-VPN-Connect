@@ -304,7 +304,7 @@ internal fun waterWallOptionsFooter(document: Map<String, Any?>) = buildString {
     }
     append(" Switch to Wi-Fi When Available moves the connection to Wi-Fi as soon as it appears, and back to cellular when Wi-Fi is lost. On Sleep: Off closes the connection while the device sleeps, Pause closes it and connects again at wake, Stay keeps it.")
     if (NodeChain.hint(document)?.get("type") == NodeChain.HINT_CONNECTION) {
-        append(" With System VPN (TUN) as the WaterWall input in Settings, Remote DNS answers lookups with placeholder addresses, so each connection carries the name to the chain and the server resolves it.")
+        append(" With System VPN (TUN) as the WaterWall input in Settings, Remote DNS answers lookups with placeholder addresses so WaterWall receives the hostname. The chain settings determine where the name is resolved.")
     }
 }
 

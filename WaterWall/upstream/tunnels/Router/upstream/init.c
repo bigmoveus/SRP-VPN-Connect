@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "DomainResolver/interface.h"
-
 #include "loggers/network_logger.h"
 
 void routerTunnelUpStreamInit(tunnel_t *t, line_t *l)
@@ -18,8 +16,6 @@ void routerTunnelUpStreamInit(tunnel_t *t, line_t *l)
         tunnelPrevDownStreamFinish(t, l);
         return;
     }
-    // SRP client: remembered now, because the resolver's line state lasts only through this Init
-    ls->return_name = ts->domain_resolver_tunnel != NULL && domainresolverLineResolvedHere(ts->domain_resolver_tunnel, l);
     addresscontextClearDetectedProtocols(dest);
 
     router_match_ctx_t mctx = {
