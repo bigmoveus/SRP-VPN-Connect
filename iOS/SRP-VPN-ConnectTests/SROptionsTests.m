@@ -43,6 +43,8 @@
 #import "SRPProtocolViewController.h"
 #import "SRPAetherClient.h"
 #import "userNodeData.h"
+#import "SRPLogViewController.h"
+#import "SSLog.h"
 #import "SRPWaterWallClient.h"
 #import "SRPWaterWallBridge.h"
 #import <SRPParser/SRPParser.h>
@@ -63,6 +65,7 @@
 @interface UIViewController (SRPHomeScreenTesting)
 - (void)pingAllProfiles;
 - (void)editNode;
+- (void)saveTrustForProfile:(NodeModel *)profile response:(YDUnsafeAuthResponse)response;
 @end
 
 @interface UIViewController (SRPWaterWallNodeTesting)
@@ -133,21 +136,6 @@
 }
 @end
 
-@interface PDVPNManager (SRPTunnelURITesting)
-- (BOOL)connectDirectly:(NSDictionary *)server;
-@end
-
-// Keeps the URI that connectDirectly: hands to connect: instead of starting a VPN
-@interface SRPTunnelURICapturingManager : PDVPNManager
-@property (nonatomic, copy) NSString *capturedURI;
-@end
-
-@implementation SRPTunnelURICapturingManager
-- (void)connect:(NSString *)url {
-    self.capturedURI = url;
-}
-@end
-
 // Lifecycle tests never start a bridge; the app test bundle has no engine linkage.
 static SRPWaterWallCallbacks SRPTestWWCallbacks;
 
@@ -195,6 +183,71 @@ static UILabel *SRPLatencyLabel(UIView *view, NSString *text) {
     return nil;
 }
 #endif
+
+@interface PDVPNManager (SRPManagerTesting)
++ (NSSet<NSString *> *)credentialReferencesInProviderConfiguration:(NSDictionary *)configuration;
+- (NSDictionary *)configurationForServer:(NSDictionary *)server;
+- (void)loadVPNManager:(YDProviderManagerCompletion)completion;
+- (void)createVPNConfiguration:(YDProviderManagerCompletion)completion;
+- (void)handlePreferences:(NSArray *)managers completion:(YDProviderManagerCompletion)completion;
+@end
+
+// Hold the two system callbacks separately to exercise cancellation and supersession without a VPN entitlement.
+@interface SRPTestVPNPreferences : NSObject
+@property (nonatomic) BOOL enabled;
+@property (nonatomic, strong) NETunnelProviderProtocol *protocolConfiguration;
+@property (nonatomic, copy) NSString *localizedDescription;
+@property (nonatomic, copy) void (^saved)(NSError *);
+@property (nonatomic, copy) void (^reloaded)(NSError *);
+@property (nonatomic) NSUInteger saves;
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *starts;
+@end
+
+@implementation SRPTestVPNPreferences
+- (void)saveToPreferencesWithCompletionHandler:(void (^)(NSError *))completion {
+    self.saves++;
+    self.saved = completion;
+}
+- (void)loadFromPreferencesWithCompletionHandler:(void (^)(NSError *))completion { self.reloaded = completion; }
+- (id)connection { return self; }
+- (NEVPNStatus)status { return NEVPNStatusDisconnected; }
+- (void)stopVPNTunnel {}
+- (BOOL)startVPNTunnelWithOptions:(NSDictionary *)options andReturnError:(NSError **)error {
+    [self.starts addObject:options];
+    return YES;
+}
+@end
+
+@interface SRPTestVPNManager : PDVPNManager
+@property (nonatomic, strong) SRPTestVPNPreferences *preferences;
+@property (nonatomic) NSUInteger creations;
+@property (nonatomic) NSUInteger loads;
+@property (nonatomic) BOOL deferEmptyLoad;
+@property (nonatomic, copy) void (^completeEmptyLoad)(void);
+@end
+
+@implementation SRPTestVPNManager
+- (instancetype)init {
+    if ((self = [super init])) {
+        self.preferences = [SRPTestVPNPreferences new];
+        self.preferences.protocolConfiguration = [NETunnelProviderProtocol new];
+        self.preferences.starts = [NSMutableArray new];
+    }
+    return self;
+}
+- (void)loadVPNManager:(YDProviderManagerCompletion)completion {
+    self.loads++;
+    if (self.deferEmptyLoad) {
+        self.completeEmptyLoad = ^{ [self handlePreferences:@[] completion:completion]; };
+    } else {
+        completion((id)self.preferences);
+    }
+}
+- (void)createVPNConfiguration:(YDProviderManagerCompletion)completion {
+    self.creations++;
+    completion((id)self.preferences);
+}
+@end
 
 @interface SRPTestVPNConnection : NEVPNConnection
 @property (nonatomic) NEVPNStatus status;
@@ -277,6 +330,93 @@ static NSString *SRPWWImportProblem(NSArray *nodes) {
         XCTAssertEqual(manager.status, YDVPNStatusDisconnected);
     } @finally {
         [manager setValue:@(originalStatus) forKey:@"status"];
+    }
+}
+
+- (void)testPendingVPNStartHonorsDisconnectAndSupersedingProfiles {
+    SRPTestVPNManager *manager = [SRPTestVPNManager new];
+    SRPTestVPNPreferences *store = manager.preferences;
+    NSDictionary *(^profile)(NSString *, NSString *) = ^NSDictionary *(NSString *type, NSString *nodeID) {
+        return @{@"type": type, @"node_id": nodeID, @"username": @"", @"password": @"", @"address": @"vpn.example", @"port": @"443"};
+    };
+    YDUnsafeAuthRequest unexpected = ^(YDUnsafeAuthResponse reply) { XCTFail(@"Unexpected certificate preflight"); };
+    [manager connectUsing:profile(@"wireguard", @"cancelled") auth:unexpected];
+    XCTAssertEqual(manager.status, YDVPNStatusConnecting);
+    [manager disconnect];
+    store.saved(nil);
+    XCTAssertNil(store.reloaded);
+    XCTAssertEqual(store.starts.count, 0U);
+
+    [manager connectUsing:profile(@"waterwall", @"old") auth:unexpected];
+    store.saved(nil);
+    void (^oldReload)(NSError *) = store.reloaded;
+    [manager connectUsing:profile(@"ssh", @"new") auth:unexpected];
+    XCTAssertEqual(store.saves, 2U);
+    oldReload(nil);
+    XCTAssertEqual(store.starts.count, 0U);
+    XCTAssertEqual(store.saves, 3U);
+    store.saved(nil);
+    store.reloaded(nil);
+    XCTAssertEqual(store.starts.count, 1U);
+    XCTAssertEqualObjects(store.starts.firstObject[@"node_id"], @"new");
+    XCTAssertTrue([store.starts.firstObject[@"uri"] hasPrefix:@"ssh://"]);
+    XCTAssertEqualObjects(store.protocolConfiguration.providerConfiguration[@"configuration"], store.starts.firstObject);
+}
+
+- (void)testInstalledVPNReferencesIncludeLegacyURLsAndWaterWallFallbacks {
+    NSDictionary *options = @{@"configuration": @{
+        @"uri": @"openvpn://private@2001:db8::1:443?profile_ref=ovpn%2Dold&profile=inline&proxy_pass_ref=proxy-old#ignore",
+        @"waterwall": @{@"ww_chain_ref": @"chain", @"password": @"inline",
+                        @"ww_fallbacks": @[@{@"ww_secret_ref": @"inner", @"ww_outer_secret_ref": @"outer"}, @{@"password_key": @"old-password"}]}
+    }};
+    XCTAssertEqualObjects([PDVPNManager credentialReferencesInProviderConfiguration:options],
+                          [NSSet setWithArray:(@[@"ovpn-old", @"proxy-old", @"chain", @"inner", @"outer", @"old-password"])]);
+    XCTAssertEqual([PDVPNManager credentialReferencesInProviderConfiguration:@{@"uri": @"openvpn://user@host?profile=inline"}].count, 0U);
+}
+
+- (void)testInitialSetupAndConnectSharePreferenceCreation {
+    SRPTestVPNManager *manager = [SRPTestVPNManager new];
+    manager.deferEmptyLoad = YES;
+    [manager setupVPNManager];
+    [manager connect:@"ssh://test@vpn.example:22"];
+    XCTAssertEqual(manager.loads, 1U);
+    manager.completeEmptyLoad();
+    manager.completeEmptyLoad = nil;
+    XCTAssertEqual(manager.creations, 1U);
+    XCTAssertEqual(manager.preferences.saves, 1U);
+    manager.preferences.saved(nil);
+    manager.preferences.reloaded(nil);
+    XCTAssertEqual(manager.preferences.starts.count, 1U);
+}
+
+- (void)testVPNPreferencesRecoverRenamedManagerOrCreateWhenMissing {
+    SRPTestVPNManager *manager = [SRPTestVPNManager new];
+    SRPTestVPNPreferences *renamed = [SRPTestVPNPreferences new];
+    renamed.localizedDescription = @"Renamed VPN";
+    renamed.protocolConfiguration = [NETunnelProviderProtocol new];
+    renamed.protocolConfiguration.serverAddress = @"com.md.vpn.x.work";
+    __block NETunnelProviderManager *result = nil;
+    [manager handlePreferences:@[renamed] completion:^(NETunnelProviderManager *found) { result = found; }];
+    XCTAssertEqual((id)result, renamed);
+    XCTAssertEqual(manager.creations, 0U);
+    renamed.protocolConfiguration.serverAddress = @"other.invalid";
+    renamed.protocolConfiguration.providerBundleIdentifier = @"other.provider";
+    [manager handlePreferences:@[renamed] completion:^(NETunnelProviderManager *found) { result = found; }];
+    XCTAssertEqual((id)result, manager.preferences);
+    XCTAssertEqual(manager.creations, 1U);
+}
+
+- (void)testTunnelURIFormatsIPv6AndPrefersOpenVPNKeychainReference {
+    PDVPNManager *manager = [PDVPNManager new];
+    for (NSString *host in @[@"vpn.example", @"192.0.2.1", @"2001:db8::7", @"[2001:db8::7]"]) {
+        NSDictionary *profile = @{@"type": @"openvpn", @"address": host, @"port": @"8443", @"username": @"", @"password": @"",
+                                  @"ovpn_profile": @"sensitive-inline-test-config", @"ovpn_profile_ref": @"test-id"};
+        NSString *uri = [manager configurationForServer:profile][@"uri"];
+        XCTAssertTrue([uri containsString:@"&profile_ref=test-id"]);
+        XCTAssertFalse([uri containsString:@"sensitive-inline-test-config"]);
+        NSString *authority = [host containsString:@":"] ? @"[2001:db8::7]" : host;
+        XCTAssertTrue([uri containsString:[NSString stringWithFormat:@"@%@:8443?", authority]]);
+        XCTAssertEqualObjects([NSURL URLWithString:uri].port, @8443);
     }
 }
 
@@ -612,13 +752,13 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
         XCTAssertEqualObjects(chain.lastObject[@"settings"][@"address"], @"waterwall.example.com");
         XCTAssertEqualObjects(m.server, @"waterwall.example.com");
         XCTAssertEqualObjects(m.port, @"8443");
-        // The secrets are in the chain now, so the former fields and Keychain entries are gone
+        // Preparing connection parameters must keep the original saved profile usable.
         XCTAssertNil(m.waterwallConfigJSON);
         XCTAssertNil(m.password);
         XCTAssertNil(m.passwordKey);
         XCTAssertNil(m.waterwallOuterSecretRef);
         XCTAssertNil([SRPKeychain passwordForKey:passwordKey]);
-        XCTAssertNil([SRPKeychain passwordForKey:outerRef]);
+        XCTAssertEqualObjects([SRPKeychain passwordForKey:outerRef], @"outer-secret");
         XCTAssertFalse([CheckConnectData convertLegacyWaterWallProfile:m], @"A profile is converted once");
 
         NodeModel *r = [CheckConnectData getModalForDic:d];
@@ -629,6 +769,7 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
         XCTAssertFalse([CheckConnectData convertLegacyWaterWallProfile:r]);
     } @finally {
         [CheckConnectData deleteStoredSecretsOfProfile:m];
+        [SRPKeychain deletePasswordForKey:outerRef];
     }
 }
 
@@ -3779,6 +3920,97 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
     [self waitForExpectations:@[response] timeout:15];
 }
 
+- (void)testConnectionLogClearsActiveWriterAndReadsUTF8Tail {
+    NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+    @try {
+        XCTAssertTrue(SRPBeginConnectionLog(url));
+        SSLogM(@"old session");
+        XCTAssertTrue(SRPClearConnectionLog(url, NULL));
+        SSLogM(@"written after clearing");
+        NSString *log = SRPReadConnectionLog(url, NULL);
+        XCTAssertTrue([log containsString:@"written after clearing"]);
+        XCTAssertFalse([log containsString:@"old session"]);
+
+        NSString *longLine = [@"مرحبًا" stringByPaddingToLength:4000 withString:@" فارسی " startingAtIndex:0];
+        for (NSUInteger i = 0; i < 400; i++) {
+            SSLogMessage(@"%@ %lu", longLine, (unsigned long)i);
+        }
+        NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:NULL];
+        XCTAssertLessThanOrEqual(attributes.fileSize, 2ULL * 1024 * 1024);
+        log = SRPReadConnectionLog(url, NULL);
+        XCTAssertTrue([log containsString:@"فارسی"]);
+        XCTAssertTrue([log hasSuffix:@"399\n"]);
+        XCTAssertFalse([log containsString:@"\uFFFD"]);
+    } @finally {
+        SRPEndConnectionLog();
+        [NSFileManager.defaultManager removeItemAtURL:url error:NULL];
+    }
+}
+
+- (NSString *)displayedConnectionLog {
+    SRPLogViewController *viewer = [SRPLogViewController new];
+    for (UIView *view in viewer.view.subviews) {
+        if ([view isKindOfClass:UITextView.class]) return ((UITextView *)view).text;
+    }
+    XCTFail(@"The connection log viewer did not display its text.");
+    return @"";
+}
+
+- (void)testNativeFatalCannotExposeConfiguredCredentials {
+    SRPWaterWallClient *client = [SRPWaterWallClient new];
+    client.coreJSON = @"{}";
+    client.nodesJSON = @"{\"nodes\":[{\"settings\":{\"headers\":{\"Custom\":\"private-test-marker\"}}}]}";
+    [client startRuntimeLocked];
+    @try {
+        const char *fatal = "2026-11-20 09:25:40.146 FATAL invalid setting: private-test-marker";
+        SRPTestWWCallbacks.log(SRPTestWWCallbacks.context, 5, fatal, strlen(fatal));
+        XCTAssertEqualObjects([client valueForKey:@"startupProblem"], @"[private diagnostic omitted]");
+    } @finally {
+        [client closeAndWait];
+    }
+}
+
+// Run on a signed device with the Release configuration and a working SRP_WW_CHAIN_JSON fixture.
+- (void)testOrdinaryWaterWallConnectionLogWhenConfigured {
+    if (![NSProcessInfo.processInfo.environment[@"SRP_WW_CONNECTION_LOG_TEST"] boolValue]) {
+        XCTSkip(@"Set SRP_WW_CONNECTION_LOG_TEST and a working WaterWall profile on the test device.");
+    }
+    PDVPNManager *manager = PDVPNManager.sharedManager;
+    XCTAssertTrue([self waitForLiveVPNManagerReady:manager]);
+    if (manager.status != YDVPNStatusDisconnected) XCTSkip(@"A VPN is already active.");
+    NodeModel *model = [self liveWaterWallModelFromEnvironment];
+    XCTAssertNotNil(model);
+    if (!model) return;
+    model.nodeId = NSUUID.UUID.UUIDString;
+    model.logLevel = SSLogLevelExpert;
+    model.waterwallAutoSwitch = NO;
+    NSMutableDictionary *server = [[CheckConnectData checkConnectParmer:model] mutableCopy];
+    XCTAssertNotNil(server[@"ww_chain_ref"]);
+    XCTAssertNil(server[@"ww_test_id"]);
+    @try {
+        NSString *error = nil;
+        BOOL connected = [self waitForLiveVPNConnection:manager server:server error:&error];
+        XCTAssertTrue(connected, @"%@", error);
+        if (!connected) return;
+        NSString *log = [self displayedConnectionLog];
+        XCTAssertTrue([log containsString:@"WaterWall: starting connection (log level Expert)"]);
+        XCTAssertTrue([log containsString:@"[WaterWall native]"]);
+        XCTAssertTrue([log containsString:@"WaterWall: tunnel network settings applied"]);
+        [self waitForLiveVPNDisconnect:manager];
+
+        server[@"ww_chain_ref"] = NSUUID.UUID.UUIDString; // ordinary saved profile whose Keychain item is missing
+        server[@"log_level"] = @"normal";
+        XCTAssertFalse([self waitForLiveVPNConnection:manager server:server error:&error]);
+        log = [self displayedConnectionLog];
+        XCTAssertTrue([log containsString:@"WaterWall: starting connection (log level Normal)"]);
+        XCTAssertTrue([log containsString:@"WaterWall: startup failed: The WaterWall profile is missing from the Keychain"]);
+        XCTAssertFalse([log containsString:@"tunnel network settings applied"]);
+    } @finally {
+        if (manager.status != YDVPNStatusDisconnected) [self waitForLiveVPNDisconnect:manager];
+        [SRPKeychain deletePasswordForKey:model.waterwallChainRef];
+    }
+}
+
 - (void)testWaterWallLiveLogsWhenConfigured {
     if (![NSProcessInfo.processInfo.environment[@"SRP_FETCH_LOGS"] isEqualToString:@"1"]) return;
     PDVPNManager *manager = PDVPNManager.sharedManager;
@@ -4924,17 +5156,16 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
 
 // Every protocol that carries its login in the tunnel URI gets the password as typed: ":" and spaces at the ends
 // survive, and "?" or letters outside ASCII (a "/" in plain base64) no longer end the URI's user part. The URI is the
-// one connectDirectly: builds; the tunnel's parse: reads it with NSURL and credentialsFromTunnelURIUser:.
+// one sent in the provider configuration; the tunnel reads it with NSURL and credentialsFromTunnelURIUser:.
 - (void)testTunnelURIKeepsPasswordsWithAnyCharacter {
     XCTAssertTrue([[PDBase64 encode:@"vpnuser:?"] containsString:@"/"]);
     NSArray<NSString *> *passwords = @[@"a:b:c", @"?", @"???", @"a/b", @"  edges  ", @" p:?/ ", @"ğüşİÖç", @"пароль",
                                        @"رمز عبور", @"密码?", @">"];
     for (NSString *type in @[@"sstp", @"softether", @"openconnect", @"ssh", @"openvpn", @"wireguard", @"amnezia", @"aether"]) {
         for (NSString *password in passwords) {
-            SRPTunnelURICapturingManager *manager = [SRPTunnelURICapturingManager new];
+            PDVPNManager *manager = [PDVPNManager new];
             NSDictionary *server = @{@"type": type, @"username": @"vpnuser", @"password": password, @"address": @"vpn.example.com", @"port": @"443"};
-            XCTAssertTrue([manager connectDirectly:server]);
-            NSURL *url = [NSURL URLWithString:manager.capturedURI];
+            NSURL *url = [NSURL URLWithString:[manager configurationForServer:server][@"uri"]];
             XCTAssertEqualObjects(url.scheme, type);
             XCTAssertEqualObjects(url.host, @"vpn.example.com", @"%@ %@", type, password);
             XCTAssertNil(url.password, @"%@ %@", type, password);
@@ -5029,7 +5260,8 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
     XCTAssertEqualObjects(stored.firstObject[@"desc"], @"Kept");
     XCTAssertEqualObjects(stored.firstObject[@"ae_transport"], @"masque-h2");
     XCTAssertNil(stored.firstObject[@"ae_mode"]);
-    XCTAssertNil([SRPKeychain passwordForKey:keys], @"The dropped profile leaves nothing in the Keychain");
+    XCTAssertTrue(![SRPKeychain passwordForKey:keys] ||
+                  [[defaults arrayForKey:@"SRPRetiredCredentialKeys"] containsObject:keys]);
     [SRPKeychain deletePasswordForKey:keys];
 }
 
@@ -5048,10 +5280,10 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
         XCTAssertEqualObjects([SRPKeychain passwordForKey:ref], license);
         XCTAssertEqualObjects([CheckConnectData getModalForDic:stored].aetherLicense, license);
         XCTAssertEqualObjects([CheckConnectData checkConnectParmer:model][@"ae_license"], license, @"Connecting still gets it");
-        // Cleared in the editor: the Keychain entry goes with it
+        // The old entry remains usable until the list containing the cleared profile is committed.
         model.aetherLicense = @"";
         XCTAssertNil([CheckConnectData storedParametersForProfile:model][@"ae_license_ref"]);
-        XCTAssertNil([SRPKeychain passwordForKey:ref]);
+        XCTAssertEqualObjects([SRPKeychain passwordForKey:ref], license);
     } @finally {
         if (ref.length > 0) [SRPKeychain deletePasswordForKey:ref];
     }
@@ -5207,9 +5439,9 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
     [client setValue:@[[client currentCandidate]] forKey:@"candidates"];
     [client startRuntimeLocked];
     const char *fatal = "2026-11-20 09:25:40.146 FATAL JSON Error: VlessClient->settings->target-address (string field) is required";
-    SRPTestWWCallbacks.log(SRPTestWWCallbacks.context, 6, fatal, strlen(fatal));
+    SRPTestWWCallbacks.log(SRPTestWWCallbacks.context, 5, fatal, strlen(fatal));
     const char *next = "2026-11-20 09:25:40.147 FATAL NodeManager: node startup failure: node (\"<restricted>\") create() returned NULL handle";
-    SRPTestWWCallbacks.log(SRPTestWWCallbacks.context, 6, next, strlen(next));
+    SRPTestWWCallbacks.log(SRPTestWWCallbacks.context, 5, next, strlen(next));
     SRPTestWWCallbacks.failure(SRPTestWWCallbacks.context, 1, "WaterWall runtime stopped with an error");
     [self waitForExpectations:@[ended] timeout:2];
     XCTAssertEqualObjects(failure, @"WaterWall refused the profile: JSON Error: VlessClient->settings->target-address (string field) is required");
@@ -5273,6 +5505,89 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
     [self waitForExpectations:@[drained] timeout:2];
 }
 
+// Build a DNS response for the query the client actually sent, including its transaction ID.
+static NSData *SRPTestWWDNSReply(NSData *query, NSString *source) {
+    if (query.length < 40) return nil;
+    NSMutableData *reply = [query mutableCopy];
+    const uint8_t answer[] = {0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1};
+    [reply appendBytes:answer length:sizeof(answer)];
+    uint8_t *bytes = reply.mutableBytes;
+    memcpy(bytes + 16, bytes + 12, 4);
+    inet_pton(AF_INET, source.UTF8String, bytes + 12);
+    uint16_t sourcePort = htons(53), destinationPort = htons(12353);
+    memcpy(bytes + 20, &sourcePort, 2);
+    memcpy(bytes + 22, &destinationPort, 2);
+    uint16_t total = htons((uint16_t)reply.length), udpLength = htons((uint16_t)(reply.length - 20));
+    memcpy(bytes + 2, &total, 2);
+    memcpy(bytes + 24, &udpLength, 2);
+    bytes[30] |= 0x80;
+    bytes[35] = 1;
+    return reply;
+}
+
+- (void)testWaterWallUDPOnlyProbesTheRemoteDNSOverAStreamCarrier {
+    NSArray *nodes = @[@{@"type": @"VmessClient", @"settings": @{@"proto": @"UDP"}},
+                       @{@"type": @"TcpConnector"}];
+    SRPWaterWallCandidate *candidate = [SRPWaterWallCandidate new];
+    [candidate configureProbesForNodes:nodes options:@{@"ww_dns_probe_ip": @"192.0.2.53"} fakeDNS:YES];
+    XCTAssertFalse(candidate.probeTCP);
+    XCTAssertTrue(candidate.probeUDP);
+    XCTAssertEqualObjects(candidate.dnsServers, (@[@"198.18.0.2"]));
+    XCTAssertEqualObjects(candidate.dnsProbeAddress, @"192.0.2.53");
+
+    SRPWaterWallLifecycleTestClient *client = [SRPWaterWallLifecycleTestClient new];
+    [client applyCandidate:candidate];
+    [client beginDataPlaneProbe];
+    NSData *query = client.lastProbePacket;
+    XCTAssertEqualObjects([client valueForKey:@"probeStage"], @2);
+    const uint32_t destination = inet_addr("192.0.2.53");
+    NSData *expected = [NSData dataWithBytes:&destination length:4];
+    XCTAssertGreaterThanOrEqual(query.length, 40U);
+    if (query.length >= 40) XCTAssertEqualObjects([query subdataWithRange:NSMakeRange(16, 4)], expected);
+    [client handleProbePacket:SRPTestWWDNSReply(query, @"198.18.0.2")];
+    XCTAssertEqualObjects([client valueForKey:@"probeStage"], @2, @"A local fake DNS answer cannot validate the remote path");
+    [client handleProbePacket:SRPTestWWDNSReply(query, @"192.0.2.53")];
+    XCTNSPredicateExpectation *connected = [[XCTNSPredicateExpectation alloc]
+        initWithPredicate:[NSPredicate predicateWithFormat:@"up == YES"] object:client];
+    [self waitForExpectations:@[connected] timeout:2];
+    XCTAssertNotNil([client valueForKey:@"healthTimer"]);
+    [client stopProbe];
+    [client closeAndWait];
+}
+
+- (void)testWaterWallUDPProbeSelectionKeepsMixedAndTCPOnlyBehavior {
+    SRPWaterWallCandidate *candidate = [SRPWaterWallCandidate new];
+    NSDictionary *dynamic = @{@"type": @"VmessClient", @"settings": @{@"protocol": @"dest_context->protocol"}};
+    NSDictionary *combined = @{@"type": @"TcpUdpConnector"};
+    [candidate configureProbesForNodes:@[dynamic, combined] options:@{} fakeDNS:YES];
+    XCTAssertTrue(candidate.probeTCP && candidate.probeUDP);
+    XCTAssertEqualObjects(candidate.dnsProbeAddress, @"198.18.0.2");
+    [candidate configureProbesForNodes:@[dynamic, @{@"type": @"TcpConnector"}] options:@{} fakeDNS:YES];
+    XCTAssertTrue(candidate.probeTCP && !candidate.probeUDP);
+    [candidate configureProbesForNodes:@[@{@"type": @"HttpProxyClient"}, combined] options:@{} fakeDNS:YES];
+    XCTAssertTrue(candidate.probeTCP && !candidate.probeUDP);
+}
+
+- (void)testWaterWallUDPOnlyFailsWhenThePeerDoesNotRespond {
+    SRPWaterWallCandidate *candidate = [SRPWaterWallCandidate new];
+    [candidate configureProbesForNodes:@[@{@"type": @"VlessClient", @"settings": @{@"protocol": @"udp-associate"}},
+                                         @{@"type": @"TcpConnector"}]
+                                options:@{} fakeDNS:YES];
+    SRPWaterWallLifecycleTestClient *client = [SRPWaterWallLifecycleTestClient new];
+    [client applyCandidate:candidate];
+    client.autoReconnect = NO;
+    XCTestExpectation *failed = [self expectationWithDescription:@"UDP probe exhausted its attempts without a reply"];
+    [client setValue:[^(NSString *reason) {
+        XCTAssertEqualObjects(reason, @"WaterWall UDP/DNS probe failed after five attempts");
+        [failed fulfill];
+    } copy] forKey:@"failureCb"];
+    [client beginDataPlaneProbe];
+    [self waitForExpectations:@[failed] timeout:8];
+    XCTAssertEqual(client.submittedPackets, 5);
+    XCTAssertFalse([[client valueForKey:@"up"] boolValue]);
+    [client closeAndWait];
+}
+
 - (void)testWaterWallStartupRequiresRealHTTPAndDNSResponses {
     SRPWaterWallLifecycleTestClient *client = [SRPWaterWallLifecycleTestClient new];
     [client beginDataPlaneProbe];
@@ -5308,18 +5623,7 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
     XCTAssertFalse([[client valueForKey:@"up"] boolValue]);
     XCTAssertEqualObjects([client valueForKey:@"probeStage"], @2);
 
-    NSMutableData *dnsResponse = [client.lastProbePacket mutableCopy];
-    bytes = dnsResponse.mutableBytes;
-    memcpy(addresses, bytes + 12, 8);
-    memcpy(bytes + 12, addresses + 4, 4);
-    memcpy(bytes + 16, addresses, 4);
-    memcpy(ports, bytes + 20, 4);
-    memcpy(bytes + 20, ports + 2, 2);
-    memcpy(bytes + 22, ports, 2);
-    bytes[30] |= 0x80;
-    bytes[31] |= 0x80;
-    bytes[35] = 1;
-    [client handleProbePacket:dnsResponse];
+    [client handleProbePacket:SRPTestWWDNSReply(client.lastProbePacket, client.dnsProbeAddress)];
     XCTNSPredicateExpectation *applied = [[XCTNSPredicateExpectation alloc]
         initWithPredicate:[NSPredicate predicateWithFormat:@"up == YES"] object:client];
     [self waitForExpectations:@[applied] timeout:2];
@@ -5735,8 +6039,9 @@ static uint16_t SRPTestLoopbackPort(int *descriptor, BOOL listening) {
 - (CreateVC *)profileEditorHostForModel:(NodeModel *)model saved:(NSMutableArray<NodeModel *> *)saved {
     CreateVC *create = [NSClassFromString(@"CreateVC") new];
     create.t_modal = model;
-    [create createNodeBackResult:^(NodeModel *modal) {
+    [create createNodeBackResult:^BOOL(NodeModel *modal) {
         [saved addObject:modal];
+        return YES;
     }];
     [create loadViewIfNeeded];
     return create;
@@ -6586,6 +6891,7 @@ static uint16_t SRPTestLoopbackPort(int *descriptor, BOOL listening) {
 - (void)testHomeScreenKeepsTheProfileOnCancelAndTakesTheEditsOnSave {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     id profilesBefore = [defaults objectForKey:@"nodeArray"];
+    [defaults removeObjectForKey:@"nodeArray"];
     // This bundle compiles NodeModel too, with a singleton of its own; the home screen and Connect use the app's.
     NodeModel *shared = [NSClassFromString(@"NodeModel") shareInstance];
     NodeModel *selectedBefore = shared.selectNode;
@@ -6649,19 +6955,48 @@ static uint16_t SRPTestLoopbackPort(int *descriptor, BOOL listening) {
         NSDictionary *stored = [defaults arrayForKey:@"nodeArray"].firstObject;
         XCTAssertEqualObjects(stored[@"desc"], @"edited");
         XCTAssertEqualObjects(stored[@"node_id"], model.nodeId);
-        XCTAssertEqualObjects(stored[@"password_key"], model.passwordKey, @"The profile keeps its Keychain entries");
+        XCTAssertNotEqualObjects(stored[@"password_key"], model.passwordKey, @"A changed credential gets a fresh reference");
+        XCTAssertEqualObjects(stored[@"password_key"], shared.selectNode.passwordKey);
         XCTAssertEqualObjects(stored[@"ww_chain_ref"], model.waterwallChainRef);
         XCTAssertEqualObjects([SRPKeychain passwordForKey:model.waterwallChainRef], SRPWWExampleJSON);
         XCTAssertEqualObjects(stored[@"proxy_pass_ref"], model.proxyPasswordRef);
         XCTAssertEqualObjects(stored[@"wg_secret_ref"], model.wgSecretRef);
-        XCTAssertEqualObjects([SRPKeychain passwordForKey:model.passwordKey], @"edited secret");
+        XCTAssertEqualObjects([SRPKeychain passwordForKey:stored[@"password_key"]], @"edited secret");
     } @finally {
         [home dismissViewControllerAnimated:NO completion:nil];
         window.hidden = YES;
         [previous makeKeyWindow];
-        [defaults setObject:profilesBefore forKey:@"nodeArray"];
+        if (profilesBefore) [defaults setObject:profilesBefore forKey:@"nodeArray"];
+        else [defaults removeObjectForKey:@"nodeArray"];
+        if (shared.selectNode != model && shared.selectNode != selectedBefore) [CheckConnectData deleteStoredSecretsOfProfile:shared.selectNode];
         shared.selectNode = selectedBefore;
         [CheckConnectData deleteStoredSecretsOfProfile:model];
+    }
+}
+
+- (void)testTrustDecisionBelongsToTheProfileThatStartedTheConnection {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSArray *before = [defaults arrayForKey:@"nodeArray"];
+    NodeModel *shared = [NSClassFromString(@"NodeModel") shareInstance];
+    NodeModel *selected = shared.selectNode;
+    NodeModel *first = [NodeModel new], *second = [NodeModel new];
+    UIViewController *home = [NSClassFromString(@"ViewController") new];
+    [home setValue:[@[first, second] mutableCopy] forKey:@"nodaArray"];
+    @try {
+        [defaults removeObjectForKey:@"nodeArray"];
+        shared.selectNode = second;
+        [home saveTrustForProfile:first response:^BOOL(BOOL go) { return NO; }];
+        XCTAssertFalse(first.TLS);
+        [home saveTrustForProfile:first response:^BOOL(BOOL go) { return go; }];
+        XCTAssertTrue(first.TLS);
+        XCTAssertFalse(second.TLS);
+        NSArray *saved = [defaults arrayForKey:@"nodeArray"];
+        XCTAssertEqualObjects(saved[0][@"allowInsecure"], @YES);
+        XCTAssertEqualObjects(saved[1][@"allowInsecure"], @NO);
+    } @finally {
+        shared.selectNode = selected;
+        if (before) [defaults setObject:before forKey:@"nodeArray"];
+        else [defaults removeObjectForKey:@"nodeArray"];
     }
 }
 
@@ -6732,7 +7067,7 @@ static uint16_t SRPTestLoopbackPort(int *descriptor, BOOL listening) {
         NSString *ref = loaded.wgSecretRef;
         [loaded clearWireGuardSettings];
         XCTAssertNil([CheckConnectData storedParametersForProfile:loaded][@"wg_secret_ref"]);
-        XCTAssertNil([SRPKeychain passwordForKey:ref], @"A profile without keys leaves nothing in the Keychain");
+        XCTAssertNotNil([SRPKeychain passwordForKey:ref], @"Serializing a draft must preserve the saved profile's keys");
     } @finally {
         if (model.wgSecretRef.length > 0) [SRPKeychain deletePasswordForKey:model.wgSecretRef];
     }

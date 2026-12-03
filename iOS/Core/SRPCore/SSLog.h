@@ -25,13 +25,24 @@ int ss_log_debug_enabled(void);
 /// C entry point for the lwIP ppp logger (raw level as int)
 int ss_log_level_value(void);
 
+/// The provider and the app use the same file in the App Group.
+FOUNDATION_EXPORT NSURL *SRPConnectionLogURL(void);
+FOUNDATION_EXPORT BOOL SRPClearConnectionLog(NSURL *url, NSError * _Nullable * _Nullable error);
+FOUNDATION_EXPORT NSString *_Nullable SRPReadConnectionLog(NSURL *url, NSError * _Nullable * _Nullable error);
+/// Cap a file written by a protocol that redirects its console output.
+FOUNDATION_EXPORT void SRPCapConnectionLog(NSURL *url);
+/// A WaterWall session writes directly to the shared log, independently of console redirection.
+FOUNDATION_EXPORT BOOL SRPBeginConnectionLog(NSURL *url);
+FOUNDATION_EXPORT void SRPEndConnectionLog(void);
+FOUNDATION_EXPORT void SSLogMessage(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+
 /// Error — always printed
-#define SSLogE(fmt, ...) NSLog(@"[Y] " fmt, ##__VA_ARGS__)
+#define SSLogE(fmt, ...) SSLogMessage(@"[Y] " fmt, ##__VA_ARGS__)
 /// Milestone (connect/disconnect/auth verdict) — always printed
-#define SSLogM(fmt, ...) NSLog(@"[Y] " fmt, ##__VA_ARGS__)
+#define SSLogM(fmt, ...) SSLogMessage(@"[Y] " fmt, ##__VA_ARGS__)
 /// Info — Expert and above
-#define SSLogI(fmt, ...) do { if (SSLogEnabled(SSLogLevelExpert)) NSLog(@"[Y] " fmt, ##__VA_ARGS__); } while (0)
+#define SSLogI(fmt, ...) do { if (SSLogEnabled(SSLogLevelExpert)) SSLogMessage(@"[Y] " fmt, ##__VA_ARGS__); } while (0)
 /// Debug — Debug level only
-#define SSLogD(fmt, ...) do { if (SSLogEnabled(SSLogLevelDebug)) NSLog(@"[Y] " fmt, ##__VA_ARGS__); } while (0)
+#define SSLogD(fmt, ...) do { if (SSLogEnabled(SSLogLevelDebug)) SSLogMessage(@"[Y] " fmt, ##__VA_ARGS__); } while (0)
 
 NS_ASSUME_NONNULL_END

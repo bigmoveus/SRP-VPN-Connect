@@ -31,6 +31,8 @@ typedef void(^SRPWaterWallFailureBlock)(NSString *reason);
 @property (nonatomic, copy, nullable) NSString *localProxy;
 // The port of that proxy on 127.0.0.1.
 @property (nonatomic) uint16_t localProxyPort;
+// Supply the ordered application path; a native WireGuard profile has no WaterWall carrier to inspect.
+- (void)configureProbesForNodes:(NSArray<NSDictionary *> *)nodes options:(NSDictionary *)options fakeDNS:(BOOL)fakeDNS;
 @end
 
 // Counters of WaterWall's connections to the server (TCP, KCP and QUIC): the counts

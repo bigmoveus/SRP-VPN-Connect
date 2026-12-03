@@ -4,30 +4,11 @@
 //
 
 #import "SRPLogViewController.h"
-#import "NodeModel.h"
+#import "../Core/SRPCore/SSLog.h"
+#import <errno.h>
 
 @implementation SRPLogViewController {
     UITextView *_textView;
-}
-
-/// The extension writes srptunnel.log into the shared app-group container
-+ (NSString *)logFilePath {
-    NSURL *container = [[NSFileManager defaultManager]
-        containerURLForSecurityApplicationGroupIdentifier:@"group.tr.com.srp.vpn"];
-    // Keep the log under Library/ so it stays within the app-group's
-    // readable directories (devicectl allows Library/Documents/tmp only).
-    NSString *base = container ? container.path : NSHomeDirectory();
-    NSString *dir = [base stringByAppendingPathComponent:@"Library"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    return [dir stringByAppendingPathComponent:@"srptunnel.log"];
-}
-
-+ (NSString *)logLevelName {
-    switch ([NodeModel shareInstance].selectNode.logLevel) {
-        case 2: return @"Debug";
-        case 1: return @"Expert";
-        default: return @"Normal";
-    }
 }
 
 - (void)viewDidLoad {
@@ -41,7 +22,7 @@
                                         target:self action:@selector(onRefresh)],
         [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"square.and.arrow.up"]
                                          style:UIBarButtonItemStylePlain
-                                        target:self action:@selector(onShare)],
+                                        target:self action:@selector(onShare:)],
         [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"trash"]
                                          style:UIBarButtonItemStylePlain
                                         target:self action:@selector(onClear)],
@@ -65,11 +46,13 @@
 }
 
 - (void)onRefresh {
-    NSString *path = [SRPLogViewController logFilePath];
-    NSString *log = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-    NSString *header = [NSString stringWithFormat:@"# srptunnel.log — log level: %@\n\n",
-                        [SRPLogViewController logLevelName]];
-    _textView.text = [header stringByAppendingString:log.length > 0 ? log : @"(no log yet — connect once to produce one)"];
+    NSError *error = nil;
+    NSString *log = SRPReadConnectionLog(SRPConnectionLogURL(), &error);
+    if (error && !([error.domain isEqualToString:NSPOSIXErrorDomain] && error.code == ENOENT)) {
+        _textView.text = [NSString stringWithFormat:@"Could not read the connection log. %@", error.localizedDescription];
+    } else {
+        _textView.text = log.length ? log : @"The connection log is empty.";
+    }
     // auto-scroll to the end
     dispatch_async(dispatch_get_main_queue(), ^{
         NSRange end = NSMakeRange(self->_textView.text.length, 0);
@@ -78,17 +61,23 @@
 }
 
 - (void)onClear {
-    NSString *path = [SRPLogViewController logFilePath];
-    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-    [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
-    [self onRefresh];
+    NSError *error = nil;
+    if (SRPClearConnectionLog(SRPConnectionLogURL(), &error)) {
+        [self onRefresh];
+    } else {
+        _textView.text = [NSString stringWithFormat:@"Could not clear the connection log. %@", error.localizedDescription];
+    }
 }
 
-- (void)onShare {
-    NSString *path = [SRPLogViewController logFilePath];
-    NSURL *url = [NSURL fileURLWithPath:path];
+- (void)onShare:(UIBarButtonItem *)sender {
+    NSURL *url = SRPConnectionLogURL();
+    if (![NSFileManager.defaultManager isReadableFileAtPath:url.path]) {
+        [self onRefresh];
+        return;
+    }
     UIActivityViewController *share = [[UIActivityViewController alloc]
         initWithActivityItems:@[url] applicationActivities:nil];
+    share.popoverPresentationController.barButtonItem = sender;
     [self presentViewController:share animated:YES completion:nil];
 }
 

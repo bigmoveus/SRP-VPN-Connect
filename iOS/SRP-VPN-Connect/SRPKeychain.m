@@ -21,13 +21,20 @@ static NSString * const kSRPKeychainService = @"tr.com.srp.vpn";
 + (BOOL)setPassword:(NSString *)password forKey:(NSString *)key {
     if (password == nil || key == nil) return NO;
     NSMutableDictionary *query = [self baseQueryForKey:key];
-    // delete any existing item first (simplest update strategy)
-    SecItemDelete((__bridge CFDictionaryRef)query);
-    query[(__bridge id)kSecValueData] = [password dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *value = [password dataUsingEncoding:NSUTF8StringEncoding];
+    if (!value) return NO;
+    NSDictionary *changes = @{(__bridge id)kSecValueData: value};
+    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)changes);
+    if (status != errSecItemNotFound) return status == errSecSuccess;
+    NSMutableDictionary *item = [query mutableCopy];
+    [item addEntriesFromDictionary:changes];
 #if !TARGET_OS_OSX
-    query[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+    item[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
 #endif
-    OSStatus status = SecItemAdd((__bridge CFDictionaryRef)query, NULL);
+    status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
+    if (status == errSecDuplicateItem) {
+        status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)changes);
+    }
     return status == errSecSuccess;
 }
 

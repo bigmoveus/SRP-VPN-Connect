@@ -52,7 +52,7 @@ static uint64_t SRPFootprintBytes(void);
 
 -(void)startSSTPWithOptions:(NSDictionary *)v completionHandler:(void (^)(NSError *))completionHandler {
 #if !DEBUG
-    SRPTunnelLogOpen();   // Release builds too (startTunnelWithOptions says which protocols)
+    SRPTunnelLogOpen();
 #endif
 
     SSSstp *p = [[SSSstp alloc] init];
@@ -178,7 +178,7 @@ static uint64_t SRPFootprintBytes(void);
 
 -(void)startSoftEtherWithOptions:(NSDictionary *)v completionHandler:(void (^)(NSError *))completionHandler {
 #if !DEBUG
-    SRPTunnelLogOpen();   // Release builds too (startTunnelWithOptions says which protocols)
+    SRPTunnelLogOpen();
 #endif
     // Writable dir for the SoftEther core (also where the tunnel log lives)
     NSString *dir = [SRPTunnelLogPath() stringByDeletingLastPathComponent];
@@ -316,7 +316,7 @@ static uint64_t SRPFootprintBytes(void);
 
 -(void)startOpenConnectWithOptions:(NSDictionary *)v completionHandler:(void (^)(NSError *))completionHandler {
 #if !DEBUG
-    SRPTunnelLogOpen();   // Release builds too (startTunnelWithOptions says which protocols)
+    SRPTunnelLogOpen();
 #endif
     [SRPOpenConnectClient initializeCore];
 
@@ -436,7 +436,7 @@ static uint64_t SRPFootprintBytes(void);
 
 -(void)startSSHWithOptions:(NSDictionary *)v completionHandler:(void (^)(NSError *))completionHandler {
 #if !DEBUG
-    SRPTunnelLogOpen();   // Release builds too (startTunnelWithOptions says which protocols)
+    SRPTunnelLogOpen();
 #endif
     SRPSSHClient *ssh = [[SRPSSHClient alloc] init];
     ssh.host = v[@"address"];
@@ -538,10 +538,11 @@ static uint64_t SRPFootprintBytes(void);
 
 -(void)startOpenVPNWithOptions:(NSDictionary *)v completionHandler:(void (^)(NSError *))completionHandler {
 #if !DEBUG
-    SRPTunnelLogOpen();   // Release builds too (startTunnelWithOptions says which protocols)
+    SRPTunnelLogOpen();
 #endif
     SRPOpenVPNClient *ovpn = [[SRPOpenVPNClient alloc] init];
-    ovpn.profileText = [v[@"profile"] stringByRemovingPercentEncoding];
+    ovpn.profileText = [v[@"profile_ref"] length] ? [SRPKeychain passwordForKey:[v[@"profile_ref"] stringByRemovingPercentEncoding]] :
+        [v[@"profile"] stringByRemovingPercentEncoding];  // previously installed configurations
     if (ovpn.profileText.length == 0) {
         completionHandler([NSError errorWithDomain:@"SRPVPN" code:-3 userInfo:@{NSLocalizedDescriptionKey: @"No .ovpn profile is stored in this VPN profile. Import one in the profile editor."}]);
         return;
@@ -667,7 +668,7 @@ static uint64_t SRPFootprintBytes(void);
     SRPWireGuardClient *wg = [[SRPWireGuardClient alloc] init];
     wg.amnezia = [v[@"xx"] isEqualToString:@"amnezia"];
 #if !DEBUG
-    SRPTunnelLogOpen();   // Release builds too (startTunnelWithOptions says which protocols)
+    SRPTunnelLogOpen();
 #endif
     wg.configText = [v[@"wg_conf"] stringByRemovingPercentEncoding];
     if (wg.configText.length == 0) {
@@ -753,7 +754,7 @@ static uint64_t SRPFootprintBytes(void);
 #if DEBUG
     [self debugTlsProbe:@"162.159.198.2"];   // raw BSD TLS probe, engine-free
 #else
-    SRPTunnelLogOpen();   // Release builds too (startTunnelWithOptions says which protocols)
+    SRPTunnelLogOpen();
 #endif
     SRPAetherClient *ae = [[SRPAetherClient alloc] init];
     // The engine keeps its identity/last-good endpoint in the shared
@@ -932,26 +933,13 @@ static BOOL SRPWWLocalPortIsFree(uint16_t port) {
     candidate.nodesJSON = [SRPWaterWallNodeChain JSONWithDocument:runtime];
     candidate.udpCarrier = [SRPWaterWallNodeChain documentUsesUDPCarrier:document];
     NSArray<NSDictionary *> *chain = [SRPWaterWallNodeChain chainOfDocument:document];
-    NSSet *applications = [NSSet setWithArray:@[@"VlessClient", @"VmessClient", @"TrojanClient", @"Socks5Client", @"HttpProxyClient"]];
-    for (NSDictionary *node in chain) {
-        // An HTTP CONNECT proxy carries TCP only, and an application with a fixed protocol carries that one
-        NSDictionary *settings = [node[@"settings"] isKindOfClass:NSDictionary.class] ? node[@"settings"] : @{};
-        id protocol = settings[@"protocol"] ?: settings[@"proto"];
-        if ([node[@"type"] isEqual:@"HttpProxyClient"]) candidate.probeUDP = NO;
-        if ([applications containsObject:node[@"type"]] && ([protocol isEqual:@"tcp"] || [protocol isEqual:@"connect"])) candidate.probeUDP = NO;
-        if ([applications containsObject:node[@"type"]] && ([protocol isEqual:@"udp"] || [protocol isEqual:@"udp-associate"])) candidate.probeTCP = NO;
-        if ([node[@"type"] isEqual:@"EncryptionClient"]) candidate.tunnelAddress = @"10.44.0.4";
-    }
-    candidate.probeUDP = candidate.probeUDP && [chain.lastObject[@"type"] isEqual:@"TcpUdpConnector"];
+    [candidate configureProbesForNodes:chain options:v fakeDNS:fakeDNS];
+    if ([[chain valueForKey:@"type"] containsObject:@"EncryptionClient"]) candidate.tunnelAddress = @"10.44.0.4";
     // Packets reach the far end with this source address, which our packet servers expect
     if (!connections) candidate.tunnelAddress = @"10.44.0.4";
     candidate.endpointIP = endpointIPs.firstObject;
     candidate.endpointIPs = endpointIPs;
     candidate.remoteAddress = endpoints.firstObject[@"host"] ?: @"127.0.0.1";
-    candidate.probeAddress = [v[@"ww_probe_ip"] length] > 0 ? v[@"ww_probe_ip"] : @"1.1.1.1";
-    candidate.dnsProbeAddress = fakeDNS ? @"198.18.0.2" :
-                                [v[@"ww_dns_probe_ip"] length] > 0 ? v[@"ww_dns_probe_ip"] : candidate.probeAddress;
-    if (fakeDNS) candidate.dnsServers = @[@"198.18.0.2"];
     if (![input isEqualToString:SRPWaterWallInputTUN]) {
         uint16_t port = (uint16_t)[SRPWaterWallNodeChain portForInput:input];
         if (!SRPWWLocalPortIsFree(port)) {
@@ -998,16 +986,6 @@ static BOOL SRPWWLocalPortIsFree(uint16_t port) {
     SRPWaterWallCandidate *candidate = [SRPWaterWallCandidate new];
     candidate.name = [v[@"desc"] length] > 0 ? v[@"desc"] : [SRPWaterWallChainConfig summaryForConfiguration:configuration];
     candidate.udpCarrier = [SRPWaterWallChainConfig configurationUsesUDPCarrier:configuration];
-    if ([configuration[@"mode"] isEqualToString:@"chain"]) {
-        NSDictionary *application = configuration[@"node-options"][@"application"];
-        NSString *protocol = application[@"protocol"] ?: application[@"proto"];
-        if ([configuration[@"application"] isEqualToString:@"http-proxy"]) candidate.probeUDP = NO;
-        if ([protocol isEqualToString:@"tcp"] || [protocol isEqualToString:@"connect"]) {
-            candidate.probeUDP = NO;
-        } else if ([protocol isEqualToString:@"udp"] || [protocol isEqualToString:@"udp-associate"]) {
-            candidate.probeTCP = NO;
-        }
-    }
     if ([configuration[@"input"] isEqualToString:@"raw-ipv4"] || [configuration[@"outer"] isEqualToString:@"aead"]) candidate.tunnelAddress = @"10.44.0.4";
     NSString *serverAddress = [v[@"address"] length] > 0 ? v[@"address"] : @"127.0.0.1";
     NSString *endpointAddress = v[@"endpoint_ip"];
@@ -1065,21 +1043,18 @@ static BOOL SRPWWLocalPortIsFree(uint16_t port) {
         return nil;
     }
     SSLogM(@"WaterWall: node graph generated");
+    NSArray<NSDictionary *> *nodes = @[];
     if (![SRPWaterWallChainConfig isWireGuardConfiguration:configuration]) {
         NSDictionary *graph = [NSJSONSerialization JSONObjectWithData:[nodesJSON dataUsingEncoding:NSUTF8StringEncoding]
                                                                options:0
                                                                  error:nil];
-        NSArray<NSDictionary *> *nodes = graph[@"nodes"];
-        candidate.probeUDP = candidate.probeUDP && [nodes.lastObject[@"type"] isEqualToString:@"TcpUdpConnector"];
+        nodes = graph[@"nodes"];
     }
     candidate.nodesJSON = nodesJSON;
     candidate.remoteAddress = serverAddress;
-    candidate.probeAddress = [v[@"ww_probe_ip"] length] > 0 ? v[@"ww_probe_ip"] : @"1.1.1.1";
     BOOL fakeDNS = (v[@"ww_fake_dns"] == nil || [v[@"ww_fake_dns"] boolValue]) &&
                    [SRPWaterWallChainConfig configurationAllowsRouting:configuration];
-    candidate.dnsProbeAddress = fakeDNS ? @"198.18.0.2" :
-                                [v[@"ww_dns_probe_ip"] length] > 0 ? v[@"ww_dns_probe_ip"] : candidate.probeAddress;
-    if (fakeDNS) candidate.dnsServers = @[@"198.18.0.2"];
+    [candidate configureProbesForNodes:nodes options:v fakeDNS:fakeDNS];
     if ([SRPWaterWallChainConfig isWireGuardConfiguration:configuration]) {
         candidate.probeTCP = candidate.probeTCP && SRPWWProbeAddressAllowed(candidate.probeAddress, candidate.allowedIPs);
         candidate.probeUDP = candidate.probeUDP && SRPWWProbeAddressAllowed(candidate.dnsProbeAddress, candidate.allowedIPs);
@@ -1089,10 +1064,15 @@ static BOOL SRPWWLocalPortIsFree(uint16_t port) {
 }
 
 - (void)startWaterWallWithOptions:(NSDictionary *)v completionHandler:(void (^)(NSError *))completionHandler {
+    SRPBeginConnectionLog(SRPConnectionLogURL());
+    SRPWaterWallClient *client = [SRPWaterWallClient new];
+    client.logLevel = [v[@"log_level"] isEqualToString:@"debug"] ? SSLogLevelDebug :
+                      [v[@"log_level"] isEqualToString:@"expert"] ? SSLogLevelExpert : SSLogLevelNormal;
+    SSLogSetLevel((SSLogLevel)client.logLevel);
+    SSLogM(@"WaterWall: starting connection (log level %@)", (@[@"Normal", @"Expert", @"Debug"])[client.logLevel]);
     if ([v[@"ww_test_id"] length] > 0) {
-        NSURL *container = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:@"group.tr.com.srp.vpn"];
-        NSString *base = container ? container.path : NSHomeDirectory();
-        NSString *path = [base stringByAppendingPathComponent:@"Library/ww-native-current.log"];
+        NSString *path = [[SRPConnectionLogURL() URLByDeletingLastPathComponent]
+                          URLByAppendingPathComponent:@"ww-native-current.log"].path;
         if ([NSFileManager.defaultManager fileExistsAtPath:path]) {
             NSString *backup = [path stringByAppendingFormat:@".%.0f.previous", NSDate.date.timeIntervalSince1970];
             [NSFileManager.defaultManager moveItemAtPath:path toPath:backup error:nil];
@@ -1108,15 +1088,16 @@ static BOOL SRPWWLocalPortIsFree(uint16_t port) {
         if (freopen(path.fileSystemRepresentation, "a", stderr) != NULL) setvbuf(stderr, NULL, _IOLBF, 0);
 #endif
     }
-    SRPWaterWallClient *client = [SRPWaterWallClient new];
     client.liveDiagnostics = [v[@"ww_test_id"] length] > 0;
     SSLogM(@"WaterWall: parsing profile");
     NSString *failure = nil;
     SRPWaterWallCandidate *selected = [self waterWallCandidateWithOptions:v resolver:client failure:&failure];
     if (selected == nil) {
+        SSLogE(@"WaterWall: startup failed: %@", failure);
         // The app shows this reason after the VPN ends, as it shows a failed connection's
         [[[NSUserDefaults alloc] initWithSuiteName:@"group.tr.com.srp.vpn"] setObject:@{@"message": failure, @"date": NSDate.date}
                                                                                  forKey:@"SRPLastError"];
+        SRPEndConnectionLog();
         completionHandler([NSError errorWithDomain:@"SRPVPN" code:-3 userInfo:@{NSLocalizedDescriptionKey: failure}]);
         return;
     }
@@ -1136,7 +1117,6 @@ static BOOL SRPWWLocalPortIsFree(uint16_t port) {
         }
         client.fallbacks = fallbacks;
     }
-    client.logLevel = [v[@"log_level"] isEqualToString:@"debug"] ? 2 : [v[@"log_level"] isEqualToString:@"expert"] ? 1 : 0;
     client.autoReconnect = v[@"auto_reconnect"] ? [v[@"auto_reconnect"] boolValue] : YES;
     client.retryTimes = [v[@"retry_times"] integerValue];
     client.switchToWifi = v[@"switch_to_wifi"] ? [v[@"switch_to_wifi"] boolValue] : YES;
@@ -1152,8 +1132,10 @@ static BOOL SRPWWLocalPortIsFree(uint16_t port) {
         if (finished) return;
         finished = YES;
         if (error) {
+            SSLogE(@"WaterWall: startup failed: %@", error.localizedDescription);
             [shared setObject:@{@"message": error.localizedDescription, @"date": [NSDate date]} forKey:@"SRPLastError"];
         } else {
+            SSLogM(@"WaterWall: tunnel network settings applied");
             [shared removeObjectForKey:@"SRPLastError"];
         }
         completionHandler(error);
@@ -1234,7 +1216,7 @@ static void logIPv4(NSString *dir, NSData *pkt, long n) {
     }
     const uint8_t *b = pkt.bytes;
     if (pkt.length >= 20 && (b[0] >> 4) == 4) {
-        NSLog(@"[SRP-PKT] %@ #%ld %d.%d.%d.%d -> %d.%d.%d.%d proto=%d len=%lu",
+        SSLogMessage(@"[SRP-PKT] %@ #%ld %d.%d.%d.%d -> %d.%d.%d.%d proto=%d len=%lu",
               dir, n, b[12], b[13], b[14], b[15], b[16], b[17], b[18], b[19], b[9], (unsigned long)pkt.length);
     }
 #endif
@@ -1368,91 +1350,29 @@ static void SRPLogSSTPMemoryIfHigh(void) {
 // can read it. Truncated on every tunnel start (fresh log per connection);
 // never wiped on stop (the user reads it after a failure) — only capped.
 static NSString *SRPTunnelLogPath(void) {
-    NSURL *container = [[NSFileManager defaultManager]
-        containerURLForSecurityApplicationGroupIdentifier:@"group.tr.com.srp.vpn"];
-    // Keep the log under Library/ so it stays within the app-group's
-    // readable directories (devicectl allows Library/Documents/tmp only).
-    NSString *base = container ? container.path : NSHomeDirectory();
-    NSString *dir = [base stringByAppendingPathComponent:@"Library"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    return [dir stringByAppendingPathComponent:@"srptunnel.log"];
+    return SRPConnectionLogURL().path;
 }
 
-/// Cap growth: when the log exceeds ~2MB, keep its last 512KB (the tail is
-/// what post-mortem debugging needs; wiping it loses exactly that)
-static void SRPTunnelLogCap(NSString *path) {
-    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
-    if (attrs.fileSize > 2 * 1024 * 1024) {
-        NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
-        if (!fh) return;
-        [fh seekToFileOffset:attrs.fileSize - 512 * 1024];
-        NSData *tail = [fh readDataToEndOfFile];
-        [fh closeFile];
-        [tail writeToFile:path atomically:YES];
-    }
-}
-
-/// Sends stdout and stderr (NSLog's lines too) to a fresh log for this tunnel start.
+/// Other protocols send their console output to the same file.
 static void SRPTunnelLogOpen(void) {
-    NSString *logFilePath = SRPTunnelLogPath();
-    [[NSFileManager defaultManager] removeItemAtPath:logFilePath error:nil];
-    [[NSFileManager defaultManager] createFileAtPath:logFilePath contents:nil attributes:nil];
-    // Append mode: two streams opened with "w+" each kept their own offset and wrote over each other's lines.
-    freopen([logFilePath cStringUsingEncoding:NSUTF8StringEncoding], "a", stdout);
-    freopen([logFilePath cStringUsingEncoding:NSUTF8StringEncoding], "a", stderr);
-    // A file-backed stdout is fully buffered; a stopped extension loses the
-    // tail (or all) of the log. Line-buffer both streams instead.
-    setvbuf(stdout, NULL, _IOLBF, 0);
-    setvbuf(stderr, NULL, _IOLBF, 0);
+    SRPEndConnectionLog();
+    NSURL *url = SRPConnectionLogURL();
+    SRPClearConnectionLog(url, NULL);
+    const char *path = url.path.fileSystemRepresentation;
+    if (freopen(path, "a", stdout)) setvbuf(stdout, NULL, _IOLBF, 0);
+    if (freopen(path, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
 }
 
 - (void)startTunnelWithOptions:(NSDictionary *)options completionHandler:(void (^)(NSError *))completionHandler {
-
-#if DEBUG
-    // Debug builds log every protocol; Release builds only the protocols retested with it (SSTP, SoftEther, SSL VPN, SSH, OpenVPN, WireGuard,
-    // AmneziaWG, Aether), from their start methods.
-    SRPTunnelLogOpen();
-#endif
-    // Never log credentials: mask the URI userinfo, and the SSL VPN Path (an ocserv camouflage secret), before logging
-    NSString* (^maskURI)(NSString *) = ^NSString *(NSString *uri) {
-        if (!uri) {
-            return uri;
-        }
-        uri = [uri stringByReplacingOccurrencesOfString:@"([?&]ocpath=)[^&#]*" withString:@"$1<redacted>"
-                                                options:NSRegularExpressionSearch range:NSMakeRange(0, uri.length)];
-        // The OpenVPN profile holds the client's private key and the tls-crypt key; a WireGuard configuration its keys;
-        // a WARP+ license is a secret too
-        uri = [uri stringByReplacingOccurrencesOfString:@"([?&](?:profile|wg_conf|wg_private_key|wg_preshared_key|wg_header_protection_key|ae_license)=)[^&#]*" withString:@"$1<redacted>"
-                                                options:NSRegularExpressionSearch range:NSMakeRange(0, uri.length)];
-        NSRange schemeEnd = [uri rangeOfString:@"//"];
-        NSRange atSign = [uri rangeOfString:@"@"];
-        if (schemeEnd.location != NSNotFound && atSign.location != NSNotFound && atSign.location > schemeEnd.location + 1) {
-            return [uri stringByReplacingCharactersInRange:NSMakeRange(schemeEnd.location + 2, atSign.location - schemeEnd.location - 2) withString:@"***"];
-        }
-        return uri;
-    };
-    NSMutableDictionary *safeOptions = options.mutableCopy;
-    safeOptions[@"uri"] = maskURI(safeOptions[@"uri"]);
-    if (safeOptions[@"waterwall"]) safeOptions[@"waterwall"] = @"<redacted>";
-    NSDictionary *vendorData = safeOptions[@"VendorData"];
-    NSDictionary *vendorConf = vendorData[@"configuration"];
-    if (vendorConf) {
-        NSMutableDictionary *safeConf = vendorConf.mutableCopy;
-        safeConf[@"uri"] = maskURI(safeConf[@"uri"]);
-        if (safeConf[@"waterwall"]) safeConf[@"waterwall"] = @"<redacted>";
-        NSMutableDictionary *safeVendor = vendorData.mutableCopy;
-        safeVendor[@"configuration"] = safeConf;
-        safeOptions[@"VendorData"] = safeVendor;
-    }
-#if DEBUG
-    NSLog(@"[SRP] startTunnel options: %@", safeOptions);
-#endif
 
     if (!options) {
         NETunnelProviderProtocol *protocolConfiguration = (NETunnelProviderProtocol *)self.protocolConfiguration;
         NSMutableDictionary *copy = protocolConfiguration.providerConfiguration.mutableCopy;
         options = copy[@"configuration"];
     }
+#if DEBUG
+    if (![options[@"waterwall"] isKindOfClass:NSDictionary.class]) SRPTunnelLogOpen();
+#endif
     NSDictionary *ss;
     NSString *uri = options[@"uri"];
     BOOL global = [options[@"global"] boolValue];
@@ -1519,6 +1439,7 @@ static void SRPTunnelLogOpen(void) {
         self.wwReadInFlight = NO;
     }
     [self.wwClient closeAndWait];
+    SRPEndConnectionLog();
     self.wwClient = nil;
     BOOL v = self.sstpActive && [[lwIP shared] close];
     self.sstpActive = NO;
@@ -1528,7 +1449,7 @@ static void SRPTunnelLogOpen(void) {
     // Keep the log for post-mortem reading; only cap its size
     fflush(stdout);
     fflush(stderr);
-    SRPTunnelLogCap(SRPTunnelLogPath());
+    SRPCapConnectionLog(SRPConnectionLogURL());
     completionHandler();
 }
 

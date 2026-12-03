@@ -18,6 +18,7 @@ static NSString *const kYDApplicationDNSListKey = @"kYDApplicationDNSListKey";
 static NSString *__groundID__ = @"Cw21d48KFNss2DY4D.com.jf.net.extension";
 
 typedef void(^YDFetchCompletion)(NETunnelProviderManager *manager);
+typedef void(^SRPCredentialReferencesCompletion)(NSSet<NSString *> *references);
 
 @interface PDProgressSummer : NSObject
 @property (nonatomic, copy)YDUploadProgress progress;
@@ -52,7 +53,14 @@ typedef void(^YDFetchCompletion)(NETunnelProviderManager *manager);
     NSLock *_lock;
     NSMutableDictionary *_cache;
 
-    YDUnsafeAuthRequest _authHandler;
+    NSMutableArray<YDFetchCompletion> *_managerWaiters;
+    NSMutableArray<SRPCredentialReferencesCompletion> *_credentialWaiters;
+    NSUInteger _preferenceWrites;
+    NSUInteger _preferenceRevision;
+    BOOL _readingCredentials;
+    NSDictionary *_pendingStart;
+    BOOL _savingStart;
+    BOOL _preparingStart;
     NSString *_requestedNodeID;
     NSURLSession *_certSession;
     NSUInteger _connectionGeneration;
@@ -170,34 +178,141 @@ typedef void(^YDFetchCompletion)(NETunnelProviderManager *manager);
     [_userDefaults setInteger:engine forKey:@"engine"];
 }
 
--(void)setupVPNManager:(YDFetchCompletion)completion {
-    [NETunnelProviderManager loadAllFromPreferencesWithCompletionHandler:^(NSArray<NETunnelProviderManager *> * _Nullable managers, NSError * _Nullable error) {
-        if (managers.count == 0) {
-            [self createVPNConfiguration:completion];
-            if (error) {
-                NSLog(@"loadAllFromPreferencesWithCompletionHandler: %@", error);
+// These fields hold account identifiers. The same dictionaries can also hold inline
+// credentials and certificates, which are never added to the result.
+static void SRPCollectCredentialReferences(NSDictionary *options, NSMutableSet<NSString *> *references) {
+    if (![options isKindOfClass:NSDictionary.class]) return;
+    NSArray *keys = @[@"profile_ref", @"ovpn_profile_ref", @"proxy_pass_ref", @"ww_chain_ref",
+                      @"ww_secret_ref", @"ww_outer_secret_ref", @"wg_secret_ref", @"ae_license_ref",
+                      @"password_key", @"cert_key", @"cert_ref"];
+    for (NSString *key in keys) {
+        id value = options[key];
+        if ([value isKindOfClass:NSString.class] && [value length]) [references addObject:value];
+    }
+    NSString *uri = options[@"uri"];
+    if ([uri isKindOfClass:NSString.class]) {
+        // Read the saved query even when an older app serialized an invalid host.
+        NSRange separator = [uri rangeOfString:@"?"];
+        if (separator.location != NSNotFound) {
+            NSString *query = [uri substringFromIndex:NSMaxRange(separator)];
+            NSRange fragment = [query rangeOfString:@"#"];
+            if (fragment.location != NSNotFound) query = [query substringToIndex:fragment.location];
+            for (NSString *field in [query componentsSeparatedByString:@"&"]) {
+                NSRange equals = [field rangeOfString:@"="];
+                if (equals.location == NSNotFound) continue;
+                NSString *key = [[field substringToIndex:equals.location] stringByRemovingPercentEncoding];
+                if (!key || ![keys containsObject:key]) continue;
+                NSString *value = [[field substringFromIndex:NSMaxRange(equals)] stringByRemovingPercentEncoding];
+                if (value.length) [references addObject:value];
             }
+        }
+    }
+    SRPCollectCredentialReferences(options[@"configuration"], references);
+    SRPCollectCredentialReferences(options[@"waterwall"], references);
+    NSArray *fallbacks = options[@"ww_fallbacks"];
+    if ([fallbacks isKindOfClass:NSArray.class]) {
+        for (NSDictionary *fallback in fallbacks) SRPCollectCredentialReferences(fallback, references);
+    }
+}
+
++ (NSSet<NSString *> *)credentialReferencesInProviderConfiguration:(NSDictionary *)configuration {
+    NSMutableSet *references = [NSMutableSet set];
+    SRPCollectCredentialReferences(configuration, references);
+    return [references copy];
+}
+
++ (void)loadInstalledCredentialReferences:(SRPCredentialReferencesCompletion)completion {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        PDVPNManager *manager = self.sharedManager;
+        if (!manager->_credentialWaiters) manager->_credentialWaiters = [NSMutableArray array];
+        [manager->_credentialWaiters addObject:[completion copy]];
+        [manager readCredentialReferencesIfIdle];
+    });
+}
+
+- (void)readCredentialReferencesIfIdle {
+    if (!_credentialWaiters.count || _readingCredentials || _preparingStart || _savingStart || _preferenceWrites) return;
+    _readingCredentials = YES;
+    NSUInteger generation = _connectionGeneration, revision = _preferenceRevision;
+    [NETunnelProviderManager loadAllFromPreferencesWithCompletionHandler:^(NSArray<NETunnelProviderManager *> *managers, NSError *error) {
+        self->_readingCredentials = NO;
+        if (generation != self->_connectionGeneration || revision != self->_preferenceRevision ||
+            self->_savingStart || self->_preparingStart || self->_preferenceWrites) {
+            [self readCredentialReferencesIfIdle];
             return;
         }
-        [self handlePreferences:managers completion:completion];
+        NSMutableSet *references = [NSMutableSet set];
+        for (NETunnelProviderManager *manager in managers) {
+            NETunnelProviderProtocol *protocol = (NETunnelProviderProtocol *)manager.protocolConfiguration;
+            if ([protocol isKindOfClass:NETunnelProviderProtocol.class]) {
+                [references unionSet:[PDVPNManager credentialReferencesInProviderConfiguration:protocol.providerConfiguration]];
+            }
+        }
+        NSSet *result = error ? nil : [references copy];
+        NSArray *waiters = self->_credentialWaiters;
+        self->_credentialWaiters = nil;
+        for (SRPCredentialReferencesCompletion waiter in waiters) waiter(result);
     }];
-    
+}
+
+- (void)saveManager:(NETunnelProviderManager *)manager completion:(void (^)(NSError *))completion {
+    ++_preferenceWrites;
+    [manager saveToPreferencesWithCompletionHandler:^(NSError *error) {
+        --self->_preferenceWrites;
+        if (!error) ++self->_preferenceRevision;
+        completion(error);
+        if (!error) {
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"SRPInstalledVPNConfigurationDidChange" object:nil];
+        }
+        [self readCredentialReferencesIfIdle];
+    }];
+}
+
+-(void)setupVPNManager:(YDFetchCompletion)completion {
+    if (_managerWaiters != nil) {
+        [_managerWaiters addObject:[completion copy]];
+        return;
+    }
+    _managerWaiters = [NSMutableArray arrayWithObject:[completion copy]];
+    [self loadVPNManager:^(NETunnelProviderManager *manager) {
+        NSArray<YDFetchCompletion> *waiters = self->_managerWaiters;
+        self->_managerWaiters = nil;
+        for (YDFetchCompletion waiter in waiters) waiter(manager);
+    }];
+}
+
+- (void)loadVPNManager:(YDFetchCompletion)loaded {
+    [NETunnelProviderManager loadAllFromPreferencesWithCompletionHandler:^(NSArray<NETunnelProviderManager *> *managers, NSError *error) {
+        if (error) {
+            NSLog(@"VPN preferences load failed (%ld)", (long)error.code);
+            loaded(nil);
+        } else {
+            [self handlePreferences:managers completion:loaded];
+        }
+    }];
 }
 
 -(void)setupVPNManager {
-    [self setupVPNManager:^(NETunnelProviderManager *manager) { [self setupConnection:manager]; }];
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self setupVPNManager]; });
+        return;
+    }
+    NSUInteger generation = _connectionGeneration;
+    [self setupVPNManager:^(NETunnelProviderManager *manager) {
+        if (generation == self->_connectionGeneration && !self->_preparingStart) [self setupConnection:manager];
+    }];
 }
 
 -(void)updateStatusForConnection:(NEVPNConnection *)connection {
     switch (connection.status) {
         case NEVPNStatusInvalid:
         case NEVPNStatusDisconnected:
-        case NEVPNStatusReasserting:
             _status = YDVPNStatusDisconnected;
             break;
         case NEVPNStatusConnected:
             _status = YDVPNStatusConnected;
             break;
+        case NEVPNStatusReasserting:
         case NEVPNStatusConnecting:
             _status = YDVPNStatusConnecting;
             break;
@@ -291,7 +406,7 @@ typedef void(^YDFetchCompletion)(NETunnelProviderManager *manager);
             _rsp(key, obj.intValue);
         }];
     }
-    NSLog(@"observeValueForKeyPath keyPath:%@ info:%@", keyPath, vinfo);
+
 }
 
 -(void)reenableManager:(YDFetchCompletion)complection {
@@ -299,9 +414,9 @@ typedef void(^YDFetchCompletion)(NETunnelProviderManager *manager);
         if(_providerManager.enabled == NO) {
             NSLog(@"providerManager is disabled, so reenable");
             _providerManager.enabled = YES;
-            [_providerManager saveToPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
+            [self saveManager:_providerManager completion:^(NSError * _Nullable error) {
                 if (error) {
-                    NSLog(@"saveToPreferencesWithCompletionHandler:%@", error);
+                    NSLog(@"VPN preferences save failed (%ld)", (long)error.code);
                     complection(nil);
                     return;
                 }
@@ -319,90 +434,114 @@ typedef void(^YDFetchCompletion)(NETunnelProviderManager *manager);
     }
 }
 
-// Mask URI userinfo (may contain base64 credentials) before logging
-static NSString *SRPMaskedURI(NSString *uri) {
-    if (uri == nil) return nil;
-    // The SSL VPN Path may hold an ocserv camouflage secret, and a WARP+ license is a secret too
-    uri = [uri stringByReplacingOccurrencesOfString:@"([?&](?:ocpath|ae_license)=)[^&#]*" withString:@"$1<redacted>"
-                                            options:NSRegularExpressionSearch range:NSMakeRange(0, uri.length)];
-    NSRange schemeEnd = [uri rangeOfString:@"//"];
-    NSRange atSign = [uri rangeOfString:@"@"];
-    if (schemeEnd.location != NSNotFound && atSign.location != NSNotFound && atSign.location > schemeEnd.location + 1) {
-        return [uri stringByReplacingCharactersInRange:NSMakeRange(schemeEnd.location + 2, atSign.location - schemeEnd.location - 2) withString:@"***"];
-    }
-    return uri;
+static NSString *SRPAuthorityHost(NSString *host) {
+    if ([host containsString:@":"] && ![host hasPrefix:@"["]) return [NSString stringWithFormat:@"[%@]", host];
+    return host;
 }
 
--(void)connect:(NSString *)url {
-    NSLog(@"[SRP] connect: entered, manager=%@", _providerManager ? @"exists" : @"nil");
-    _connectedURL = url;
-    [self reenableManager:^(NETunnelProviderManager *manager) {
-        NSLog(@"[SRP] reenableManager completion: manager=%@", manager ? @"ok" : @"NIL");
-        if (!manager){
-            return;
-        }
-        NSString *uri = url;
-        NSDictionary *providerConfiguration = @{@"type":@(0), @"uri":uri, @"global":@(self.isGlobalMode), @"udp_socks":@(self.udpSocks),
-                                                @"node_id":_requestedNodeID ?: @""};
-        NETunnelProviderProtocol *protocolConfiguration = (NETunnelProviderProtocol *)_providerManager.protocolConfiguration;
-        NSMutableDictionary *copy = protocolConfiguration.providerConfiguration.mutableCopy;
-        copy[@"configuration"] = providerConfiguration;
-        // Never log credentials: mask the URI userinfo before logging
-        NSMutableDictionary *safeConfig = providerConfiguration.mutableCopy;
-        safeConfig[@"uri"] = SRPMaskedURI(uri);
-        NSLog(@"connect using: %@", safeConfig);
-        protocolConfiguration.providerConfiguration = copy;
-        [_providerManager saveToPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
-            NSUserDefaults *shared = [[NSUserDefaults alloc] initWithSuiteName:__groundID__];
-            if (error) {
-                NSLog(@"saveToPreferencesWithCompletionHandler:%@", error);
-                [shared setObject:@{@"message": error.localizedDescription, @"date": NSDate.date} forKey:@"SRPLastError"];
-                return;
-            }
-            [self setupVPNManager:^(NETunnelProviderManager *freshManager) {
-                if (!freshManager) {
-                    [shared setObject:@{@"message": @"The VPN configuration could not be loaded.", @"date": NSDate.date} forKey:@"SRPLastError"];
-                    return;
-                }
-                [self setupConnection:freshManager];
+- (void)postConnectionStatus {
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"kApplicationVPNStatusDidChangeNotification" object:nil];
+}
+
+// Preferences completions and the certificate delegate run on the main queue. Keep each
+// start's immutable options and generation together until its preference transaction ends.
+- (NSUInteger)beginConnectionForNode:(NSString *)nodeID {
+    NSUInteger generation = ++_connectionGeneration;
+    [_certSession invalidateAndCancel];
+    _certSession = nil;
+    _requestedNodeID = [nodeID copy];
+    _pendingStart = nil;
+    _preparingStart = YES;
+    _status = YDVPNStatusConnecting;
+    [_userDefaults removeObjectForKey:@"SRPLastError"];
+    [self postConnectionStatus];
+    return generation;
+}
+
+- (void)finishPreparationWithError:(NSString *)message generation:(NSUInteger)generation {
+    if (generation != _connectionGeneration) return;
+    if (message) [_userDefaults setObject:@{@"message": message, @"date": NSDate.date} forKey:@"SRPLastError"];
+    _preparingStart = NO;
+    _status = YDVPNStatusDisconnected;
+    [self postConnectionStatus];
+    [self readCredentialReferencesIfIdle];
+}
+
+- (void)startNextConfiguration {
+    if (_savingStart || !_pendingStart) return;
+    NSDictionary *options = _pendingStart;
+    NSUInteger generation = _connectionGeneration;
+    _pendingStart = nil;
+    _savingStart = YES;
+    void (^done)(NSString *) = ^(NSString *error) {
+        if (error) [self finishPreparationWithError:error generation:generation];
+        self->_savingStart = NO;
+        [self startNextConfiguration];
+        [self readCredentialReferencesIfIdle];
+    };
+    [self setupVPNManager:^(NETunnelProviderManager *manager) {
+        if (generation != self->_connectionGeneration) return done(nil);
+        if (!manager) return done(@"The VPN configuration could not be loaded.");
+        NETunnelProviderProtocol *protocol = (NETunnelProviderProtocol *)manager.protocolConfiguration;
+        NSMutableDictionary *settings = [protocol.providerConfiguration mutableCopy] ?: [NSMutableDictionary dictionary];
+        settings[@"configuration"] = options;
+        protocol.providerConfiguration = settings;
+        manager.enabled = YES;
+        [self saveManager:manager completion:^(NSError *error) {
+            if (generation != self->_connectionGeneration) return done(nil);
+            if (error) return done(error.localizedDescription);
+            [manager loadFromPreferencesWithCompletionHandler:^(NSError *reloadError) {
+                if (generation != self->_connectionGeneration) return done(nil);
+                if (reloadError) return done(reloadError.localizedDescription);
+                self->_providerManager = manager;
+                self->_connectedURL = options[@"uri"];
                 NSError *startError = nil;
-                [(NETunnelProviderSession *)freshManager.connection startVPNTunnelWithOptions:providerConfiguration andReturnError:&startError];
-                if (startError) {
-                    NSLog(@"startVPNTunnelWithOptions:%@", startError);
-                    [shared setObject:@{@"message": startError.localizedDescription, @"date": NSDate.date} forKey:@"SRPLastError"];
+                self->_preparingStart = NO;
+                if (![(NETunnelProviderSession *)manager.connection startVPNTunnelWithOptions:options andReturnError:&startError]) {
+                    return done(startError.localizedDescription ?: @"The VPN could not start.");
                 }
+                done(nil);
             }];
         }];
     }];
+}
 
+- (BOOL)queueConfiguration:(NSDictionary *)options generation:(NSUInteger)generation {
+    if (generation != _connectionGeneration || !_preparingStart) return NO;
+    if (!options) {
+        [self finishPreparationWithError:@"The VPN profile is incomplete." generation:generation];
+        return NO;
+    }
+    _pendingStart = options;
+    [self startNextConfiguration];
+    return YES;
+}
+
+-(void)connect:(NSString *)url {
+    if (!NSThread.isMainThread) {
+        dispatch_sync(dispatch_get_main_queue(), ^{ [self connect:url]; });
+        return;
+    }
+    NSUInteger generation = [self beginConnectionForNode:nil];
+    NSDictionary *options = @{@"type": @0, @"uri": url, @"node_id": @"",
+                              @"global": @(self.isGlobalMode), @"udp_socks": @(self.udpSocks)};
+    [self queueConfiguration:options generation:generation];
 }
 
 -(BOOL)connectUsing:(NSDictionary *)server auth:(YDUnsafeAuthRequest)auth {
-    _requestedNodeID = server[@"node_id"];
-    [_certSession invalidateAndCancel];
-    _certSession = nil;
-    NSUInteger generation = ++_connectionGeneration;
-    // Never log credentials: redact the password before logging
-    NSMutableDictionary *safeServer = server.mutableCopy;
-    if (safeServer[@"password"]) safeServer[@"password"] = @"***";
-    if (safeServer[@"ww_outer_secret"]) safeServer[@"ww_outer_secret"] = @"***";
-    if (safeServer[@"wg_conf"]) safeServer[@"wg_conf"] = @"***";
-    if (safeServer[@"wg_private_key"]) safeServer[@"wg_private_key"] = @"***";
-    if (safeServer[@"wg_preshared_key"]) safeServer[@"wg_preshared_key"] = @"***";
-    if (safeServer[@"ww_config"]) safeServer[@"ww_config"] = @"***";
-    if (safeServer[@"oc_path"]) safeServer[@"oc_path"] = @"***";
-    if (safeServer[@"ae_license"]) safeServer[@"ae_license"] = @"***";
-    if (safeServer[@"ww_fallbacks"]) {
-        safeServer[@"ww_fallbacks"] = [NSString stringWithFormat:@"%lu profiles", (unsigned long)[server[@"ww_fallbacks"] count]];
+    if (!NSThread.isMainThread) {
+        __block BOOL accepted;
+        dispatch_sync(dispatch_get_main_queue(), ^{ accepted = [self connectUsing:server auth:auth]; });
+        return accepted;
     }
-    NSLog(@"connect>>%@", safeServer);
+    server = [server copy];
+    NSUInteger generation = [self beginConnectionForNode:server[@"node_id"]];
+    if (generation != _connectionGeneration) return NO;
     // TLS pre-check with a user dialog on untrusted certificates applies to
     // all protocols: SSTP, SoftEther and OpenConnect (AnyConnect/F5/...).
     if ([server[@"type"] isEqualToString:@"sstp"] ||
         [server[@"type"] isEqualToString:@"softether"] ||
         [server[@"type"] isEqualToString:@"openconnect"]) {
-
-        _authHandler = auth;
 
         NSString *address = server[@"address"];
         NSString *port = [NSString stringWithFormat:@"%@", server[@"port"]];
@@ -417,7 +556,7 @@ static NSString *SRPMaskedURI(NSString *uri) {
         // Allow Untrusted is on — connect without certificate verification
         BOOL allowInsecure = [server[@"allowInsecure"] boolValue];
         if (allowInsecure) {
-            return [self connectDirectly:server];
+            return [self queueConfiguration:[self configurationForServer:server] generation:generation];
         }
 
         _certChecked = NO;
@@ -427,12 +566,17 @@ static NSString *SRPMaskedURI(NSString *uri) {
         BOOL customSni = [server[@"type"] isEqualToString:@"sstp"] && [server[@"custom_sni_enabled"] boolValue];
         _certVerifyHost = customSni && [server[@"sni"] length] > 0 ? server[@"sni"] : nil;
 
-        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"https://%@:%@", address, port]]];
+        NSURL *probeURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://%@:%@", SRPAuthorityHost(address), port]];
+        if (probeURL.host.length == 0) {
+            [self finishPreparationWithError:@"The VPN server address is invalid." generation:generation];
+            return NO;
+        }
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:probeURL];
         request.HTTPMethod = @"HEAD"; // headers only, no body download
         request.timeoutInterval = 15;
 
         NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
-        NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:nil];
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:NSOperationQueue.mainQueue];
         _certSession = session;
 
         NSURLSessionDataTask *task = [session dataTaskWithRequest:request
@@ -440,40 +584,39 @@ static NSString *SRPMaskedURI(NSString *uri) {
             [session finishTasksAndInvalidate];
             if (generation != self->_connectionGeneration) return;
             if (self->_certSession == session) self->_certSession = nil;
-            if (error) {
-                if (self->_certChecked && !self->_certTrusted && self->_lastTLSIssue) {
-                    // Invalid certificate — ask the user
-                    NSLog(@"❌ TLS verification failed: %@", self->_lastTLSIssue);
-                    _authHandler(^(BOOL go){
-                        if (go && generation == self->_connectionGeneration) {
-                            // User accepted the risk — the real connection also skips verification
-                            NSMutableDictionary *insecure = server.mutableCopy;
-                            insecure[@"allowInsecure"] = @1;
-                            [self connectDirectly:insecure];
-                        }
-                    });
-                } else {
-                    // Certificate is valid (or a network error before TLS) — continue connecting
-                    [self connectDirectly:server];
-                }
+            if (error && self->_certChecked && !self->_certTrusted && self->_lastTLSIssue) {
+                __block BOOL answered = NO;
+                BOOL (^decision)(BOOL) = ^BOOL(BOOL go) {
+                    if (answered || generation != self->_connectionGeneration) return NO;
+                    answered = YES;
+                    if (!go) {
+                        [self finishPreparationWithError:nil generation:generation];
+                        return NO;
+                    }
+                    NSMutableDictionary *insecure = server.mutableCopy;
+                    insecure[@"allowInsecure"] = @YES;
+                    return [self queueConfiguration:[self configurationForServer:insecure] generation:generation];
+                };
+                auth(^BOOL(BOOL go) {
+                    if (NSThread.isMainThread) return decision(go);
+                    __block BOOL accepted;
+                    dispatch_sync(dispatch_get_main_queue(), ^{ accepted = decision(go); });
+                    return accepted;
+                });
             } else {
-                NSLog(@"HTTPS verification passed");
-                [self connectDirectly:server];
+                [self queueConfiguration:[self configurationForServer:server] generation:generation];
             }
         }];
         [task resume];
 
     }
     else {
-        NSLog(@"[SRP] connectUsing: non-sstp type %@ -> connectDirectly", server[@"type"]);
-        BOOL r = [self connectDirectly:server];
-        NSLog(@"[SRP] connectDirectly returned %d", r);
-        return r;
+        return [self queueConfiguration:[self configurationForServer:server] generation:generation];
     }
     return YES;
 }
 
--(void)connectWaterWall:(NSDictionary *)server {
+-(NSDictionary *)waterWallConfigurationForServer:(NSDictionary *)server {
     NSArray *keys = @[@"ww_chain_ref", @"ww_config", @"address", @"port", @"username", @"password", @"ww_probe_ip", @"ww_dns_probe_ip", @"sni",
                       @"allowInsecure", @"ww_secret_ref", @"ww_outer_secret_ref", @"wg_conf",
                       @"wg_private_key", @"wg_peer_public_key", @"wg_address",
@@ -501,34 +644,7 @@ static NSString *SRPMaskedURI(NSString *uri) {
                                             @"waterwall": configuration,
                                             @"global": @(self.isGlobalMode),
                                             @"udp_socks": @(self.udpSocks)};
-    [self reenableManager:^(NETunnelProviderManager *manager) {
-        if (!manager) return;
-        NETunnelProviderProtocol *protocolConfiguration = (NETunnelProviderProtocol *)manager.protocolConfiguration;
-        NSMutableDictionary *copy = protocolConfiguration.providerConfiguration.mutableCopy;
-        copy[@"configuration"] = providerConfiguration;
-        protocolConfiguration.providerConfiguration = copy;
-        [manager saveToPreferencesWithCompletionHandler:^(NSError *error) {
-            NSUserDefaults *shared = [[NSUserDefaults alloc] initWithSuiteName:__groundID__];
-            if (error) {
-                NSLog(@"saveToPreferencesWithCompletionHandler:%@", error);
-                [shared setObject:@{@"message": error.localizedDescription, @"date": NSDate.date} forKey:@"SRPLastError"];
-                return;
-            }
-            [self setupVPNManager:^(NETunnelProviderManager *freshManager) {
-                if (!freshManager) {
-                    [shared setObject:@{@"message": @"The VPN configuration could not be loaded.", @"date": NSDate.date} forKey:@"SRPLastError"];
-                    return;
-                }
-                [self setupConnection:freshManager];
-                NSError *startError = nil;
-                [(NETunnelProviderSession *)freshManager.connection startVPNTunnelWithOptions:providerConfiguration andReturnError:&startError];
-                if (startError) {
-                    NSLog(@"startVPNTunnelWithOptions:%@", startError);
-                    [shared setObject:@{@"message": startError.localizedDescription, @"date": NSDate.date} forKey:@"SRPLastError"];
-                }
-            }];
-        }];
-    }];
+    return providerConfiguration;
 }
 
 +(NSString *)tunnelURIUserWithUsername:(NSString *)username password:(NSString *)password {
@@ -549,14 +665,13 @@ static NSString *SRPMaskedURI(NSString *uri) {
              [decoded substringFromIndex:NSMaxRange(colon)]];
 }
 
--(BOOL)connectDirectly:(NSDictionary *)server {
+-(NSDictionary *)configurationForServer:(NSDictionary *)server {
     NSMutableString *uri = NSMutableString.new;
     if (!server[@"type"] || !server[@"username"] || !server[@"password"] || !server[@"address"] || !server[@"port"]) {
-        return NO;
+        return nil;
     }
     if ([server[@"type"] isEqualToString:@"waterwall"]) {
-        [self connectWaterWall:server];
-        return YES;
+        return [self waterWallConfigurationForServer:server];
     }
     if ([server[@"type"] isEqualToString:@"sstp"]) {
         [uri appendString:@"sstp://"];
@@ -583,13 +698,13 @@ static NSString *SRPMaskedURI(NSString *uri) {
         [uri appendString:@"aether://"];
     }
     else {
-        return NO;
+        return nil;
     }
     
     [uri appendFormat:@"%@", [PDVPNManager tunnelURIUserWithUsername:server[@"username"] password:server[@"password"]]];
     // Aether has no server address: keep the URI parseable regardless
     NSString *host = [server[@"address"] length] > 0 ? server[@"address"] : @"127.0.0.1";
-    [uri appendFormat:@"@%@:%@?t=1", host, server[@"port"]];
+    [uri appendFormat:@"@%@:%@?t=1", SRPAuthorityHost(host), server[@"port"]];
     if (server[@"allowInsecure"]) {
         [uri appendFormat:@"&allowInsecure=%@", server[@"allowInsecure"]];
     }
@@ -745,7 +860,9 @@ static NSString *SRPMaskedURI(NSString *uri) {
     }
     // OpenVPN engine parameters
     if ([server[@"type"] isEqualToString:@"openvpn"]) {
-        if ([server[@"ovpn_profile"] length] > 0) {
+        if ([server[@"ovpn_profile_ref"] length] > 0) {
+            [uri appendFormat:@"&profile_ref=%@", [server[@"ovpn_profile_ref"] stringByAddingPercentEncodingWithAllowedCharacters:querySafe]];
+        } else if ([server[@"ovpn_profile"] length] > 0) {
             [uri appendFormat:@"&profile=%@", [server[@"ovpn_profile"] stringByAddingPercentEncodingWithAllowedCharacters:querySafe]];
         }
         if (server[@"stunnel"]) {
@@ -793,14 +910,15 @@ static NSString *SRPMaskedURI(NSString *uri) {
     if (([server[@"type"] isEqualToString:@"wireguard"] || [server[@"type"] isEqualToString:@"amnezia"]) && [server[@"wg_conf"] length] > 0) {
         [uri appendFormat:@"&wg_conf=%@", [server[@"wg_conf"] stringByAddingPercentEncodingWithAllowedCharacters:querySafe]];
     }
-    // Mask before shortening: a long user part would push the "@" past the cut and leave the credentials unmasked
-    NSString *maskedURI = SRPMaskedURI(uri);
-    NSLog(@"[SRP] connectDirectly: uri built (%@...), calling connect:", [maskedURI substringToIndex:MIN(maskedURI.length, 60)]);
-    [self connect:uri];
-    return YES;
+    return @{@"type": @0, @"uri": [uri copy], @"node_id": server[@"node_id"] ?: @"",
+             @"global": @(self.isGlobalMode), @"udp_socks": @(self.udpSocks)};
 }
 
 -(void)setIsGlobalMode:(BOOL)isGlobalMode {
+    if (!NSThread.isMainThread) {
+        dispatch_sync(dispatch_get_main_queue(), ^{ [self setIsGlobalMode:isGlobalMode]; });
+        return;
+    }
     if (_isGlobalMode == isGlobalMode) return;
     _isGlobalMode = isGlobalMode;
     if (self.status != YDVPNStatusConnected) {
@@ -810,31 +928,31 @@ static NSString *SRPMaskedURI(NSString *uri) {
         if (!manager){
             return;
         }
-        NSString *uri = _connectedURL;
-        NETunnelProviderSession *connection = (NETunnelProviderSession *)_providerManager.connection;
-        NSDictionary *providerConfiguration = @{@"type":@(5), @"uri":uri, @"global":@(self.isGlobalMode), @"udp_socks":@(self.udpSocks)};
+        NETunnelProviderSession *connection = (NETunnelProviderSession *)manager.connection;
         NETunnelProviderProtocol *protocolConfiguration = (NETunnelProviderProtocol *)_providerManager.protocolConfiguration;
         NSMutableDictionary *copy = protocolConfiguration.providerConfiguration.mutableCopy;
+        NSMutableDictionary *providerConfiguration = [copy[@"configuration"] mutableCopy];
+        if (!providerConfiguration) return;
+        providerConfiguration[@"global"] = @(self.isGlobalMode);
         copy[@"configuration"] = providerConfiguration;
-        NSMutableDictionary *safeChange = providerConfiguration.mutableCopy;
-        safeChange[@"uri"] = SRPMaskedURI(providerConfiguration[@"uri"]);
-        NSLog(@"changeURL using: %@", safeChange);
         protocolConfiguration.providerConfiguration = copy;
-        [_providerManager saveToPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
+        [self saveManager:_providerManager completion:^(NSError * _Nullable error) {
             if (error) {
-                NSLog(@"saveToPreferencesWithCompletionHandler:%@", error);
+                NSLog(@"VPN preferences save failed (%ld)", (long)error.code);
             }
         }];
-        [connection sendProviderMessage:[NSJSONSerialization dataWithJSONObject:providerConfiguration options:(NSJSONWritingPrettyPrinted) error:nil] returnError:nil responseHandler:^(NSData * _Nullable responseData) {
-            NSString *x = [[NSString alloc] initWithData:responseData encoding:NSUTF8StringEncoding];
-            NSLog(@"sendProviderMessage=>%@", x);
-        }];
+        NSDictionary *message = @{@"type": @5, @"global": @(self.isGlobalMode)};
+        [connection sendProviderMessage:[NSJSONSerialization dataWithJSONObject:message options:0 error:nil] returnError:nil responseHandler:^(NSData *responseData) {}];
     }];
 }
 -(void)changeURL:(NSString *)uri {
     [self changeURL:uri force:NO];
 }
 -(void)changeURL:(NSString *)uri force:(BOOL)force{
+    if (!NSThread.isMainThread) {
+        dispatch_sync(dispatch_get_main_queue(), ^{ [self changeURL:uri force:force]; });
+        return;
+    }
     if ([uri isEqualToString:_connectedURL] && force == NO) {
         return;
     }
@@ -851,36 +969,41 @@ static NSString *SRPMaskedURI(NSString *uri) {
         NETunnelProviderProtocol *protocolConfiguration = (NETunnelProviderProtocol *)_providerManager.protocolConfiguration;
         NSMutableDictionary *copy = protocolConfiguration.providerConfiguration.mutableCopy;
         copy[@"configuration"] = providerConfiguration;
-        NSMutableDictionary *safeChange = providerConfiguration.mutableCopy;
-        safeChange[@"uri"] = SRPMaskedURI(providerConfiguration[@"uri"]);
-        NSLog(@"changeURL using: %@", safeChange);
         protocolConfiguration.providerConfiguration = copy;
-        [_providerManager saveToPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
+        [self saveManager:_providerManager completion:^(NSError * _Nullable error) {
             if (error) {
-                NSLog(@"saveToPreferencesWithCompletionHandler:%@", error);
+                NSLog(@"VPN preferences save failed (%ld)", (long)error.code);
             }
         }];
-        [connection sendProviderMessage:[NSJSONSerialization dataWithJSONObject:providerConfiguration options:(NSJSONWritingPrettyPrinted) error:nil] returnError:nil responseHandler:^(NSData * _Nullable responseData) {
-            NSString *x = [[NSString alloc] initWithData:responseData encoding:NSUTF8StringEncoding];
-            NSLog(@"sendProviderMessage=>%@", x);
-        }];
+        [connection sendProviderMessage:[NSJSONSerialization dataWithJSONObject:providerConfiguration options:0 error:nil] returnError:nil responseHandler:^(NSData *responseData) {}];
     }];
 }
 
 -(void)disconnect {
-    _connectionGeneration += 1;
+    if (!NSThread.isMainThread) {
+        dispatch_sync(dispatch_get_main_queue(), ^{ [self disconnect]; });
+        return;
+    }
+    ++_connectionGeneration;
+    _pendingStart = nil;
+    _preparingStart = NO;
     [_certSession invalidateAndCancel];
     _certSession = nil;
-    _authHandler = nil;
-    _status = YDVPNStatusDisconnecting;
     NETunnelProviderSession *session = (NETunnelProviderSession *)_providerManager.connection;
+    BOOL stopping = session && session.status != NEVPNStatusInvalid && session.status != NEVPNStatusDisconnected;
+    _status = stopping ? YDVPNStatusDisconnecting : YDVPNStatusDisconnected;
     [session stopVPNTunnel];
-    NSLog(@"disconnect");
+    [self postConnectionStatus];
+    [self readCredentialReferencesIfIdle];
 }
 
 -(void)connectionStatusDidChangeNotification:(NSNotification *)notification {
+    if (!NSThread.isMainThread) {
+        dispatch_sync(dispatch_get_main_queue(), ^{ [self connectionStatusDidChangeNotification:notification]; });
+        return;
+    }
     NEVPNConnection *connection = [notification.object isKindOfClass:NEVPNConnection.class] ? notification.object : _providerManager.connection;
-    if (connection == nil) return;
+    if (connection == nil || _preparingStart) return;
     [self updateStatusForConnection:connection];
     if (connection.status == NEVPNStatusConnected) {
         NSDictionary *configuration = ((NETunnelProviderProtocol *)_providerManager.protocolConfiguration).providerConfiguration[@"configuration"];
@@ -891,23 +1014,27 @@ static NSString *SRPMaskedURI(NSString *uri) {
     [[NSNotificationCenter defaultCenter] postNotificationName:@"kApplicationVPNStatusDidChangeNotification" object:nil];
 }
 
+- (NSString *)packetTunnelBundleIdentifier {
+    NSURL *extensionURL = [NSBundle.mainBundle.builtInPlugInsURL URLByAppendingPathComponent:@"SRPTunnel.appex"];
+    return extensionURL ? [NSBundle bundleWithURL:extensionURL].bundleIdentifier : nil;
+}
+
 - (void)handlePreferences:(NSArray<NETunnelProviderManager *> * _Nullable)managers completion:(YDProviderManagerCompletion)completion{
-    NETunnelProviderManager *manager;
+    NSString *bundleID = [self packetTunnelBundleIdentifier];
+    NETunnelProviderManager *legacy = nil;
     for (NETunnelProviderManager *item in managers) {
-        if ([item.localizedDescription isEqualToString:kApplicationVPNLocalizedDescription]) {
-            manager = item;
-            break;
+        NETunnelProviderProtocol *protocol = (NETunnelProviderProtocol *)item.protocolConfiguration;
+        if (![protocol isKindOfClass:NETunnelProviderProtocol.class]) continue;
+        if (bundleID && [protocol.providerBundleIdentifier isEqualToString:bundleID]) {
+            completion(item);
+            return;
         }
+        if ((!bundleID.length || !protocol.providerBundleIdentifier.length) &&
+            ([protocol.serverAddress isEqualToString:kApplicationVPNServerAddress] ||
+             [item.localizedDescription isEqualToString:kApplicationVPNLocalizedDescription])) legacy = item;
     }
-    if (manager.enabled == NO) {
-        manager.enabled = YES;
-        [manager saveToPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
-            completion(manager);
-        }];
-    }
-    else {
-        completion(manager);
-    }
+    if (legacy) completion(legacy);
+    else [self createVPNConfiguration:completion];
 }
 
 - (void)createVPNConfiguration:(YDProviderManagerCompletion)completion {
@@ -916,6 +1043,8 @@ static NSString *SRPMaskedURI(NSString *uri) {
     NETunnelProviderProtocol *protocolConfiguration = [NETunnelProviderProtocol new];
     
     protocolConfiguration.serverAddress = kApplicationVPNServerAddress;
+    NSString *providerID = [self packetTunnelBundleIdentifier];
+    if (providerID) protocolConfiguration.providerBundleIdentifier = providerID;
     
     // providerConfiguration may carry custom data
     protocolConfiguration.providerConfiguration = @{};
@@ -923,16 +1052,16 @@ static NSString *SRPMaskedURI(NSString *uri) {
 
     manager.localizedDescription = kApplicationVPNLocalizedDescription;
     manager.enabled = YES;
-    [manager saveToPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
+    [self saveManager:manager completion:^(NSError * _Nullable error) {
         if (error) {
-            NSLog(@"saveToPreferencesWithCompletionHandler:%@", error);
+            NSLog(@"VPN preferences save failed (%ld)", (long)error.code);
             completion(nil);
             return;
         }
         [manager loadFromPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
             
             if (error) {
-                NSLog(@"loadFromPreferencesWithCompletionHandler:%@", error);
+                NSLog(@"VPN preferences reload failed (%ld)", (long)error.code);
                 completion(nil);
             }
             else {
@@ -1030,7 +1159,7 @@ static NSString *SRPMaskedURI(NSString *uri) {
 }
 
 -(void)simplePing:(SimplePing *)pinger didFailWithError:(nonnull NSError *)error {
-    NSLog(@"didFailWithError: %@", error);
+    NSLog(@"Ping failed (%ld)", (long)error.code);
 }
 
 -(void)simplePing:(SimplePing *)pinger didFailToSendPacket:(NSData *)packet sequenceNumber:(uint16_t)sequenceNumber error:(NSError *)error {
@@ -1047,7 +1176,7 @@ static NSString *SRPMaskedURI(NSString *uri) {
             });
         }
     }
-    NSLog(@"didFailToSendPacket: %@", error);
+    NSLog(@"Ping send failed (%ld)", (long)error.code);
 }
 
 #pragma mark SimplePingDelegate - end
@@ -1061,17 +1190,9 @@ static NSString *SRPMaskedURI(NSString *uri) {
     }
     else {
         NETunnelProviderSession *connection = (NETunnelProviderSession *)_providerManager.connection;
-        [_providerManager saveToPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
-            if (error) {
-                NSLog(@"saveToPreferencesWithCompletionHandler:%@", error);
-            }
-        }];
         NSLog(@"schedule pinger: %ld", ips.count);
         NSDictionary *echo = @{@"type":@3, @"urls":ips, @"action":@(type)};
-        [connection sendProviderMessage:[NSJSONSerialization dataWithJSONObject:echo options:(NSJSONWritingPrettyPrinted) error:nil] returnError:nil responseHandler:^(NSData * _Nullable responseData) {
-            NSString *x = [[NSString alloc] initWithData:responseData encoding:NSUTF8StringEncoding];
-            NSLog(@"schedule pinger: %@", x);
-        }];
+        [connection sendProviderMessage:[NSJSONSerialization dataWithJSONObject:echo options:(NSJSONWritingPrettyPrinted) error:nil] returnError:nil responseHandler:^(NSData *responseData) {}];
     }
 }
 
@@ -1200,12 +1321,11 @@ static NSString *SRPMaskedURI(NSString *uri) {
     if (!connection) return;
     NSDictionary *echo = @{@"type":@1};
     NSError *error;
-    [connection sendProviderMessage:[NSJSONSerialization dataWithJSONObject:echo options:(NSJSONWritingPrettyPrinted) error:nil] returnError:&error responseHandler:^(NSData * _Nullable responseData) {
-        NSString *x = [[NSString alloc] initWithData:responseData encoding:NSUTF8StringEncoding];
-        NSLog(@"%@", x);
+    [connection sendProviderMessage:[NSJSONSerialization dataWithJSONObject:echo options:(NSJSONWritingPrettyPrinted) error:nil] returnError:&error responseHandler:^(NSData *responseData) {
+        NSLog(@"VPN echo received %lu bytes", (unsigned long)responseData.length);
     }];
     if (error) {
-        NSLog(@"echo sendProviderMessage: %@", error);
+        NSLog(@"VPN echo failed (%ld)", (long)error.code);
     }
 }
 
@@ -1317,6 +1437,10 @@ static NSString *SRPMaskedURI(NSString *uri) {
               didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
               completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition disposition, NSURLCredential *credential))completionHandler {
 
+    if (session != _certSession) {
+        completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+        return;
+    }
     // Check for server-trust authentication
     if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
         SecTrustRef serverTrust = challenge.protectionSpace.serverTrust;

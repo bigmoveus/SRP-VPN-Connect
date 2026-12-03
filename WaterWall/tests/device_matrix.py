@@ -22,6 +22,7 @@ from supported_matrix import SupportedMatrix, candidate_specs, builder_input
 # Each step is one live test in its own VPN session. A peer action fires when the
 # test logs its marker, so recovery and the retry limit meet a real server failure.
 LIFECYCLE_STEPS = (
+    ("connection-log", "testOrdinaryWaterWallConnectionLogWhenConfigured", {"SRP_WW_CONNECTION_LOG_TEST": "1"}, None),
     ("tcp-ping", "testProfileTCPPingUsesThePhysicalNetworkWhenConfigured", {"SRP_TCP_PING_LIVE_TEST": "1"}, None),
     ("sleep-modes", "testWaterWallLiveSleepModesWhenConfigured", {"SRP_SLEEP_MODES_TEST": "1"}, None),
     ("runtime-recovery", "testWaterWallLiveSleepAndRuntimeRecoveryWhenConfigured", {"SRP_RECOVERY_TEST": "1"}, None),
@@ -580,6 +581,8 @@ class DeviceMatrix(SupportedMatrix):
                                "SRP peer-failure observed": restart}}
         wanted = [label for label in os.environ.get("SRP_TEST_LIFECYCLE_STEPS", "").split(",") if label]
         selected = [step for step in LIFECYCLE_STEPS if not wanted or step[0] in wanted]
+        if item[10] == "wireguard":
+            selected = [step for step in selected if step[0] != "connection-log"]
         try:
             for label, test, extra, action in selected:
                 if not self._remote_peer_pids():

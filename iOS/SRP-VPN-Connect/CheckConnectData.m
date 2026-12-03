@@ -7,17 +7,40 @@
 
 @implementation CheckConnectData
 
+static BOOL SRPLegacyWaterWallSecretsUnavailable(NodeModel *profile) {
+    if (![profile.protocolType isEqualToString:@"waterwall"]) return NO;
+    BOOL legacy = profile.waterwallConfigJSON.length || profile.waterwallPreset.length ||
+                  (!profile.waterwallChainJSON.length && !profile.waterwallChainRef.length);
+    return legacy && ((profile.passwordKey.length && !profile.password.length) ||
+                      (profile.waterwallOuterSecretRef.length && !profile.waterwallOuterSecret.length) ||
+                      (profile.wgSecretRef.length && !profile.wgPrivateKey.length && !profile.wgConfig.length));
+}
+
+// A list save stages changed bytes under new references. Until the list commits, the old rows remain usable.
+static NSString *SRPStoreProfileSecret(NSString *value, NSString *existing, NSMutableSet<NSString *> *staged) {
+    if (staged && existing.length && [[SRPKeychain passwordForKey:existing] isEqualToString:value]) return existing;
+    NSString *key = existing.length && !staged ? existing : NSUUID.UUID.UUIDString;
+    if (![SRPKeychain setPassword:value forKey:key]) return nil;
+    [staged addObject:key];
+    return key;
+}
+
 +(NSDictionary*)checkConnectParmer:(NodeModel*)modal {
+    return [self checkConnectParmer:modal stagingSecrets:nil geoIPUpdateURL:NULL];
+}
+
++(NSDictionary*)checkConnectParmer:(NodeModel*)modal stagingSecrets:(NSMutableSet<NSString *> *)staged
+                       geoIPUpdateURL:(NSString **)updateURL {
     // A WaterWall profile from before the node editor (the live tests still describe one so) becomes its chain first:
     // its secrets move into the chain, and WaterWall's WireGuard mode becomes a WireGuard profile
-    [self convertLegacyWaterWallProfile:modal];
+    if (SRPLegacyWaterWallSecretsUnavailable(modal)) return nil;
+    [self convertLegacyWaterWallProfile:modal geoIPUpdateURL:updateURL];
     // Sync the secret into Keychain; the dict keeps the in-memory password
     // under @"password" because connectDirectly needs it for the sstp:// URI.
     if (modal.password.length > 0) {
-        if (modal.passwordKey.length == 0) {
-            modal.passwordKey = NSUUID.UUID.UUIDString;
-        }
-        [SRPKeychain setPassword:modal.password forKey:modal.passwordKey];
+        NSString *key = SRPStoreProfileSecret(modal.password, modal.passwordKey, staged);
+        if (!key) return nil;
+        modal.passwordKey = key;
     }
     NSMutableDictionary *d = [@{@"type":modal.protocolType ?: @"sstp",
              @"desc":modal.desc ?: @"",
@@ -72,7 +95,12 @@
         if (modal.sshHostKey.length > 0) d[@"hostkey"] = modal.sshHostKey;
     }
     if ([modal.protocolType isEqualToString:@"openvpn"]) {
-        d[@"ovpn_profile"] = modal.ovpnProfile ?: @"";
+        if (modal.ovpnProfile.length > 0) {
+            NSString *key = SRPStoreProfileSecret(modal.ovpnProfile, modal.ovpnProfileRef, staged);
+            if (!key) return nil;
+            modal.ovpnProfileRef = key;
+        }
+        if (modal.ovpnProfileRef.length) d[@"ovpn_profile_ref"] = modal.ovpnProfileRef;
         d[@"stunnel"] = @(modal.ovpnStunnelEnabled);
         if (modal.ovpnStunnelHost.length > 0) d[@"stunnel_host"] = modal.ovpnStunnelHost;
         if (modal.ovpnStunnelPort.length > 0) d[@"stunnel_port"] = modal.ovpnStunnelPort;
@@ -86,12 +114,15 @@
         if (modal.aetherTor.length > 0) d[@"ae_tor"] = modal.aetherTor;
     }
     if ([modal.protocolType isEqualToString:@"waterwall"]) {
-        if (modal.waterwallChainJSON.length == 0) {
+        if (modal.waterwallChainJSON.length == 0 && modal.waterwallChainRef.length == 0) {
             modal.waterwallChainJSON = [SRPWaterWallNodeChain JSONWithDocument:[SRPWaterWallNodeChain emptyDocument]];
         }
         // The chain holds UUIDs and passwords: the tunnel reads it from the Keychain, as it reads the other secrets
-        if (modal.waterwallChainRef.length == 0) modal.waterwallChainRef = NSUUID.UUID.UUIDString;
-        [SRPKeychain setPassword:modal.waterwallChainJSON forKey:modal.waterwallChainRef];
+        if (modal.waterwallChainJSON.length) {
+            NSString *key = SRPStoreProfileSecret(modal.waterwallChainJSON, modal.waterwallChainRef, staged);
+            if (!key) return nil;
+            modal.waterwallChainRef = key;
+        }
         d[@"ww_chain_ref"] = modal.waterwallChainRef;
         if (modal.waterwallProbeIP.length > 0) d[@"ww_probe_ip"] = modal.waterwallProbeIP;
         if (modal.waterwallDNSProbeIP.length > 0) d[@"ww_dns_probe_ip"] = modal.waterwallDNSProbeIP;
@@ -151,10 +182,9 @@
     // Proxy settings (outer TCP path). The proxy password is synced into the
     // Keychain like the main password; only its reference is persisted.
     if (modal.proxyPassword.length > 0) {
-        if (modal.proxyPasswordRef.length == 0) {
-            modal.proxyPasswordRef = NSUUID.UUID.UUIDString;
-        }
-        [SRPKeychain setPassword:modal.proxyPassword forKey:modal.proxyPasswordRef];
+        NSString *key = SRPStoreProfileSecret(modal.proxyPassword, modal.proxyPasswordRef, staged);
+        if (!key) return nil;
+        modal.proxyPasswordRef = key;
     }
     NSString *proxyMode = modal.proxyMode == 1 ? @"manual" : modal.proxyMode == 2 ? @"auto" : @"none";
     d[@"proxy_mode"] = proxyMode;
@@ -195,7 +225,7 @@ static NSDictionary *SRPSwitchableDocument(NodeModel *profile) {
     static const NSUInteger limit = 8;
     NSString *server = SRPServerKey(profile.server);
     if (![profile.protocolType isEqualToString:@"waterwall"] || !profile.waterwallAutoSwitch || server.length == 0) return @[];
-    [self checkConnectParmer:profile];
+    [self convertLegacyWaterWallProfile:profile];
     NSDictionary *ownDocument = SRPSwitchableDocument(profile);
     if (ownDocument == nil) return @[];
     BOOL udp = [SRPWaterWallNodeChain documentUsesUDPCarrier:ownDocument];
@@ -206,6 +236,7 @@ static NSDictionary *SRPSwitchableDocument(NodeModel *profile) {
         if (![candidate.protocolType isEqualToString:@"waterwall"] || ![SRPServerKey(candidate.server) isEqualToString:server]) continue;
         // Fallbacks travel with Keychain references only, never a plaintext secret.
         NSMutableDictionary *parameters = [[self checkConnectParmer:candidate] mutableCopy];
+        if (!parameters) continue;
         [parameters removeObjectsForKeys:@[@"password", @"ww_outer_secret"]];
         NSDictionary *document = SRPSwitchableDocument(candidate);
         // A copy of the selected profile connects the same way, so it cannot take over.
@@ -218,14 +249,20 @@ static NSDictionary *SRPSwitchableDocument(NodeModel *profile) {
 
 +(NSDictionary*)connectParametersForProfile:(NodeModel*)profile amongProfiles:(NSArray<NodeModel*>*)profiles {
     NSMutableDictionary *parameters = [[self checkConnectParmer:profile] mutableCopy];
+    if (!parameters) return nil;
     NSArray<NSDictionary*> *fallbacks = [self waterWallFallbacksForProfile:profile amongProfiles:profiles];
     if (fallbacks.count > 0) parameters[@"ww_fallbacks"] = fallbacks;
     return parameters;
 }
 
++(BOOL)supportsProfileType:(NSString *)type {
+    if (![type isKindOfClass:NSString.class]) return NO;
+    return [@[@"sstp", @"softether", @"openconnect", @"ssh", @"openvpn", @"wireguard", @"amnezia", @"aether", @"waterwall"] containsObject:type];
+}
+
 +(NodeModel*)getModalForDic:(NSDictionary*)selectDic {
     NSString *type = selectDic[@"type"];
-    if([type isEqualToString:@"sstp"] || [type isEqualToString:@"softether"] || [type isEqualToString:@"openconnect"] || [type isEqualToString:@"ssh"] || [type isEqualToString:@"openvpn"] || [type isEqualToString:@"wireguard"] || [type isEqualToString:@"amnezia"] || [type isEqualToString:@"aether"] || [type isEqualToString:@"waterwall"]) {
+    if ([self supportsProfileType:type]) {
         NodeModel * modal = [NodeModel new];
         modal.protocolType = type;
         modal.nodeName = [type isEqualToString:@"softether"] ? @"SoftEther VPN"
@@ -261,7 +298,8 @@ static NSDictionary *SRPSwitchableDocument(NodeModel *profile) {
         }
         modal.sshHostKey = selectDic[@"hostkey"];
         // OpenVPN engine fields (migration-safe: absent = no profile, stunnel off)
-        modal.ovpnProfile = selectDic[@"ovpn_profile"];
+        modal.ovpnProfileRef = selectDic[@"ovpn_profile_ref"];
+        modal.ovpnProfile = (modal.ovpnProfileRef.length ? [SRPKeychain passwordForKey:modal.ovpnProfileRef] : nil) ?: selectDic[@"ovpn_profile"];
         if (selectDic[@"stunnel"] != nil) {
             modal.ovpnStunnelEnabled = [selectDic[@"stunnel"] boolValue];
         }
@@ -297,7 +335,7 @@ static NSDictionary *SRPSwitchableDocument(NodeModel *profile) {
         // The WARP+ license comes from the Keychain; older saves kept it in the profile
         modal.aetherLicense = selectDic[@"ae_license"];
         modal.aetherLicenseRef = selectDic[@"ae_license_ref"];
-        if (modal.aetherLicenseRef.length > 0) modal.aetherLicense = [SRPKeychain passwordForKey:modal.aetherLicenseRef];
+        if (modal.aetherLicenseRef.length > 0) modal.aetherLicense = [SRPKeychain passwordForKey:modal.aetherLicenseRef] ?: modal.aetherLicense;
         modal.aetherTor = selectDic[@"ae_tor"];
         modal.waterwallChainRef = selectDic[@"ww_chain_ref"];
         if (modal.waterwallChainRef.length > 0) modal.waterwallChainJSON = [SRPKeychain passwordForKey:modal.waterwallChainRef];
@@ -407,13 +445,12 @@ static NSDictionary *SRPSwitchableDocument(NodeModel *profile) {
             modal.passwordKey = modal.waterwallSecretRef;
         }
         if (modal.passwordKey.length > 0) {
-            modal.password = [SRPKeychain passwordForKey:modal.passwordKey];
+            modal.password = [SRPKeychain passwordForKey:modal.passwordKey] ?: selectDic[@"password"];
         }
         else if ([selectDic[@"password"] length] > 0) {
             // Legacy plaintext password -> move to Keychain, keep in memory
             modal.password = selectDic[@"password"];
             modal.passwordKey = NSUUID.UUID.UUIDString;
-            [SRPKeychain setPassword:modal.password forKey:modal.passwordKey];
         }
         else {
             modal.password = @"";
@@ -458,10 +495,16 @@ static BOOL SRPWireGuardEndpoint(NSString *config, NSString **host, NSString **p
 }
 
 +(BOOL)convertLegacyWaterWallProfile:(NodeModel*)modal {
+    return [self convertLegacyWaterWallProfile:modal geoIPUpdateURL:NULL];
+}
+
++(BOOL)convertLegacyWaterWallProfile:(NodeModel*)modal geoIPUpdateURL:(NSString **)updateURL {
     if (![modal.protocolType isEqualToString:@"waterwall"]) return NO;
     BOOL legacy = modal.waterwallConfigJSON.length > 0 || modal.waterwallPreset.length > 0 ||
                   (modal.waterwallChainJSON.length == 0 && modal.waterwallChainRef.length == 0);
     if (!legacy) return NO;
+    // A temporarily unreadable legacy secret must survive until the next migration attempt.
+    if (SRPLegacyWaterWallSecretsUnavailable(modal)) return NO;
     // An empty config reads as the default one, so a stored preset is asked first; an invalid config converts to nothing
     NSDictionary *configuration = modal.waterwallConfigJSON.length > 0 ? [SRPWaterWallChainConfig configurationWithJSON:modal.waterwallConfigJSON] :
         modal.waterwallPreset.length > 0 ? [SRPWaterWallChainConfig configurationFromLegacyPreset:modal.waterwallPreset] :
@@ -503,7 +546,11 @@ static BOOL SRPWireGuardEndpoint(NSString *config, NSString **host, NSString **p
     NSDictionary *geoIP = [configuration[@"geoip"] isKindOfClass:NSDictionary.class] ? configuration[@"geoip"] : nil;
     if ([geoIP[@"update-url"] isKindOfClass:NSString.class] && [geoIP[@"update-url"] length] > 0 &&
         [NSUserDefaults.standardUserDefaults stringForKey:@"SRPGeoIPUpdateURL"].length == 0) {
-        [NSUserDefaults.standardUserDefaults setObject:geoIP[@"update-url"] forKey:@"SRPGeoIPUpdateURL"];
+        if (updateURL) {
+            if (!*updateURL) *updateURL = geoIP[@"update-url"];
+        } else {
+            [NSUserDefaults.standardUserDefaults setObject:geoIP[@"update-url"] forKey:@"SRPGeoIPUpdateURL"];
+        }
     }
     // A direct chain had no fake DNS; the option now shapes only the input SRP supplies
     if ([SRPWaterWallChainConfig isDirectConfiguration:configuration]) modal.waterwallFakeDNS = NO;
@@ -513,10 +560,7 @@ static BOOL SRPWireGuardEndpoint(NSString *config, NSString **host, NSString **p
 }
 
 +(void)clearLegacyWaterWallSettingsOfProfile:(NodeModel*)modal {
-    // The UUID, password and outer secret are in the chain now, which the Keychain keeps as a whole
-    for (NSString *key in @[modal.passwordKey ?: @"", modal.waterwallSecretRef ?: @"", modal.waterwallOuterSecretRef ?: @""]) {
-        if (key.length > 0) [SRPKeychain deletePasswordForKey:key];
-    }
+    // The saved legacy profile still owns its entries until the new list is on disk.
     modal.password = nil;
     modal.passwordKey = nil;
     modal.waterwallSecretRef = nil;
@@ -534,7 +578,13 @@ static BOOL SRPWireGuardEndpoint(NSString *config, NSString **host, NSString **p
 }
 
 +(NSDictionary*)storedParametersForProfile:(NodeModel*)modal {
-    NSMutableDictionary *d = [[self checkConnectParmer:modal] mutableCopy];
+    return [self storedParametersForProfile:modal stagingSecrets:nil geoIPUpdateURL:NULL];
+}
+
++(NSDictionary*)storedParametersForProfile:(NodeModel*)modal stagingSecrets:(NSMutableSet<NSString *> *)staged
+                             geoIPUpdateURL:(NSString **)updateURL {
+    NSMutableDictionary *d = [[self checkConnectParmer:modal stagingSecrets:staged geoIPUpdateURL:updateURL] mutableCopy];
+    if (!d) return nil;
     BOOL wireGuard = d[@"wg_conf"] != nil;
     // Never persist plaintext credentials — they live in the Keychain.
     [d removeObjectsForKeys:@[@"password", @"ww_outer_secret", @"wg_conf", @"wg_private_key", @"wg_preshared_key", @"ae_license"]];
@@ -547,26 +597,35 @@ static BOOL SRPWireGuardEndpoint(NSString *config, NSString **host, NSString **p
         if (modal.wgHeaderProtectionKey.length > 0) keys[@"header_protection_key"] = modal.wgHeaderProtectionKey;
     }
     if (keys.count > 0) {
-        if (modal.wgSecretRef.length == 0) modal.wgSecretRef = NSUUID.UUID.UUIDString;
-        NSData *json = [NSJSONSerialization dataWithJSONObject:keys options:0 error:nil];
-        [SRPKeychain setPassword:[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] forKey:modal.wgSecretRef];
+        // Older dictionaries may encode the same keys in a different order.
+        NSString *old = staged && modal.wgSecretRef.length ? [SRPKeychain passwordForKey:modal.wgSecretRef] : nil;
+        NSData *oldData = [old dataUsingEncoding:NSUTF8StringEncoding];
+        if (!oldData || ![[NSJSONSerialization JSONObjectWithData:oldData options:0 error:nil] isEqual:keys]) {
+            NSData *json = [NSJSONSerialization dataWithJSONObject:keys options:NSJSONWritingSortedKeys error:nil];
+            NSString *key = SRPStoreProfileSecret([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding],
+                                                  modal.wgSecretRef, staged);
+            if (!key) return nil;
+            modal.wgSecretRef = key;
+        }
         d[@"wg_secret_ref"] = modal.wgSecretRef;
-    } else if (modal.wgSecretRef.length > 0) {
-        [SRPKeychain deletePasswordForKey:modal.wgSecretRef];
+    } else if (modal.wgSecretRef.length && wireGuard) {
+        d[@"wg_secret_ref"] = modal.wgSecretRef;
+    } else {
         modal.wgSecretRef = nil;
     }
     // An Aether profile's WARP+ license: the Keychain has it, the list only its key
     if ([modal.protocolType isEqualToString:@"aether"] && modal.aetherLicense.length > 0) {
-        if (modal.aetherLicenseRef.length == 0) modal.aetherLicenseRef = NSUUID.UUID.UUIDString;
-        [SRPKeychain setPassword:modal.aetherLicense forKey:modal.aetherLicenseRef];
+        NSString *key = SRPStoreProfileSecret(modal.aetherLicense, modal.aetherLicenseRef, staged);
+        if (!key) return nil;
+        modal.aetherLicenseRef = key;
         d[@"ae_license_ref"] = modal.aetherLicenseRef;
-    } else if (modal.aetherLicenseRef.length > 0) {
-        [SRPKeychain deletePasswordForKey:modal.aetherLicenseRef];
+    } else if ([modal.protocolType isEqualToString:@"aether"] && !modal.aetherLicense && modal.aetherLicenseRef.length) {
+        d[@"ae_license_ref"] = modal.aetherLicenseRef;
+    } else {
         modal.aetherLicenseRef = nil;
     }
     if (![modal.protocolType isEqualToString:@"waterwall"] && modal.waterwallChainRef.length > 0) {
         // A profile moved to another protocol leaves its chain
-        [SRPKeychain deletePasswordForKey:modal.waterwallChainRef];
         modal.waterwallChainRef = nil;
         modal.waterwallChainJSON = nil;
     }
@@ -575,15 +634,21 @@ static BOOL SRPWireGuardEndpoint(NSString *config, NSString **host, NSString **p
         if (modal.waterwallConfigJSON.length > 0) d[@"ww_config"] = modal.waterwallConfigJSON;
         if (modal.waterwallPreset.length > 0) d[@"ww_preset"] = modal.waterwallPreset;
         if (modal.passwordKey.length > 0) d[@"ww_secret_ref"] = modal.passwordKey;
+        if (modal.waterwallOuterSecret.length > 0) {
+            NSString *key = SRPStoreProfileSecret(modal.waterwallOuterSecret, modal.waterwallOuterSecretRef, staged);
+            if (!key) return nil;
+            modal.waterwallOuterSecretRef = key;
+        }
         if (modal.waterwallOuterSecretRef.length > 0) d[@"ww_outer_secret_ref"] = modal.waterwallOuterSecretRef;
         d[@"ww_smart_routing"] = @(modal.waterwallSmartRouting);
     }
+    if (![modal.protocolType isEqualToString:@"openvpn"]) modal.ovpnProfileRef = nil;
     return d;
 }
 
 +(void)deleteStoredSecretsOfProfile:(NodeModel*)modal {
     for (NSString *key in @[modal.passwordKey ?: @"", modal.waterwallSecretRef ?: @"", modal.waterwallOuterSecretRef ?: @"", modal.waterwallChainRef ?: @"",
-                            modal.proxyPasswordRef ?: @"", modal.wgSecretRef ?: @"", modal.aetherLicenseRef ?: @""]) {
+                            modal.proxyPasswordRef ?: @"", modal.wgSecretRef ?: @"", modal.aetherLicenseRef ?: @"", modal.ovpnProfileRef ?: @""]) {
         if (key.length > 0) [SRPKeychain deletePasswordForKey:key];
     }
 }

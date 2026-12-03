@@ -27,7 +27,7 @@
 @property (nonatomic,strong) NSLayoutConstraint * headerHeightConstraint;
 @property (nonatomic,strong) UILabel * versionLabel;
 @property (nonatomic,assign) NSInteger selectIndex;
-@property (nonatomic,assign) BOOL wasConnecting;
+@property (nonatomic,weak) UIAlertController *tunnelErrorAlert;
 @property (nonatomic,strong) UILabel * emptyLabel;
 
 @end
@@ -38,6 +38,7 @@
     [super viewDidLoad];
 
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(vpnConnectionStatusDidChange) name:@"kApplicationVPNStatusDidChangeNotification" object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(applicationBecameActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
 
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
 
@@ -142,29 +143,35 @@
     }
 }
 
+-(void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self showLastTunnelError];
+}
+
+-(void)applicationBecameActive:(NSNotification *)notification {
+    [self showLastTunnelError];
+}
+
 -(void)vpnConnectionStatusDidChange{
     YDVPNStatus status = PDVPNManager.sharedManager.status;
     if (status != YDVPNStatusConnected) [self.latencyTester cancel];
     if (status == YDVPNStatusConnected) {
-        _wasConnecting = NO;
         [self.header showStatus:SRPHomeStatusConnected animated:YES];
         [self measureConnectedProfileLatency];
     } else if (status == YDVPNStatusConnecting) {
-        _wasConnecting = YES;
         [self.header showStatus:SRPHomeStatusConnecting animated:YES];
     }
     else if (status == YDVPNStatusDisconnected){
-        BOOL wasConnecting = _wasConnecting;
-        _wasConnecting = NO;
         [self.header showStatus:SRPHomeStatusDisconnected animated:YES];
-        if (wasConnecting) {
-            [self showLastTunnelErrorIfRecent];
-        }
+        [self showLastTunnelError];
     }
 }
 
--(void)showLastTunnelErrorIfRecent {
+-(void)showLastTunnelError {
     dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindowScene *scene = self.viewIfLoaded.window.windowScene;
+        if (!scene || scene.activationState != UISceneActivationStateForegroundActive ||
+            PDVPNManager.sharedManager.status != YDVPNStatusDisconnected || self.tunnelErrorAlert) return;
         NSUserDefaults *shared = [[NSUserDefaults alloc] initWithSuiteName:@"group.tr.com.srp.vpn"];
         NSDictionary *lastError = [shared objectForKey:@"SRPLastError"];
         if (![lastError isKindOfClass:NSDictionary.class]) {
@@ -172,16 +179,25 @@
         }
         NSDate *date = lastError[@"date"];
         NSString *message = lastError[@"message"];
-        if (![date isKindOfClass:NSDate.class] || -[date timeIntervalSinceNow] > 30 || message.length == 0) {
+        if (![date isKindOfClass:NSDate.class] || ![message isKindOfClass:NSString.class] || !message.length) {
             return;
         }
-        [shared removeObjectForKey:@"SRPLastError"];
-        [shared synchronize];
+        UIViewController *presenter = self;
+        while (presenter.presentedViewController) presenter = presenter.presentedViewController;
+        if (presenter.isBeingDismissed) {
+            [presenter.transitionCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+                [self showLastTunnelError];
+            }];
+            return;
+        }
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Connection Failed"
                                                                        message:message
                                                                 preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
+        self.tunnelErrorAlert = alert;
+        [presenter presentViewController:alert animated:YES completion:^{
+            if ([[shared objectForKey:@"SRPLastError"] isEqual:lastError]) [shared removeObjectForKey:@"SRPLastError"];
+        }];
     });
 }
 
@@ -386,13 +402,14 @@ static NSString *const kSRPSavedLatencyKey = @"SRPProfileLatency";
     create.t_modal = [self.nodaArray objectAtIndex:self.selectIndex];
     create.modalPresentationStyle = self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPad
         ? UIModalPresentationFormSheet : UIModalPresentationFullScreen;
-    [create createNodeBackResult:^(NodeModel * _Nonnull modal) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf.nodaArray replaceObjectAtIndex:self.selectIndex withObject:modal];
-            [NodeModel shareInstance].selectNode = modal;   // Connect reads the profile from here
-            [userNodeData shareInstance].nodeArray = weakSelf.nodaArray;
-            [weakSelf.homeTableview reloadData];
-        });
+    [create createNodeBackResult:^BOOL(NodeModel *modal) {
+        NSMutableArray *profiles = [weakSelf.nodaArray mutableCopy];
+        profiles[weakSelf.selectIndex] = modal;
+        if (![[userNodeData shareInstance] saveProfiles:profiles]) return NO;
+        weakSelf.nodaArray = profiles;
+        [NodeModel shareInstance].selectNode = modal;
+        [weakSelf.homeTableview reloadData];
+        return YES;
     }];
     [self presentViewController:create animated:YES completion:nil];
 }
@@ -415,36 +432,47 @@ static NSString *const kSRPSavedLatencyKey = @"SRPProfileLatency";
     }
 
     __weak typeof(self)weakSelf = self;
-    [[PDVPNManager sharedManager] connectUsing:[CheckConnectData connectParametersForProfile:[NodeModel shareInstance].selectNode
-                                                                              amongProfiles:self.nodaArray]
-                                          auth:^(YDUnsafeAuthResponse  _Nonnull response) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSString *issue = [PDVPNManager sharedManager].lastTLSIssue ?: @"The identity of the server can't be verified.";
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"DANGEROUS!"
-                                                                           message:issue
-                                                                    preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"Continue"
-                                                      style:UIAlertActionStyleDestructive
-                                                    handler:^(UIAlertAction * _Nonnull action) {
-                response(YES);
-            }]];
-            [alert addAction:[UIAlertAction actionWithTitle:@"Save and Continue"
-                                                      style:UIAlertActionStyleDestructive
-                                                    handler:^(UIAlertAction * _Nonnull action) {
-                NodeModel *node = [NodeModel shareInstance].selectNode;
-                node.TLS = YES;
-                [userNodeData shareInstance].nodeArray = weakSelf.nodaArray;
-                response(YES);
-            }]];
-            [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
-                                                      style:UIAlertActionStyleCancel
-                                                    handler:^(UIAlertAction * _Nonnull action) {
-                response(NO);
-                [weakSelf.header showStatus:SRPHomeStatusDisconnected animated:NO];
-            }]];
-            [weakSelf presentViewController:alert animated:YES completion:nil];
-        });
+    NSDictionary *parameters = [CheckConnectData connectParametersForProfile:selNode amongProfiles:self.nodaArray];
+    if (!parameters) {
+        [self.view makeToast:@"Couldn’t access this profile’s saved credentials." duration:3 position:CSToastPositionCenter];
+        return;
+    }
+    [[PDVPNManager sharedManager] connectUsing:parameters auth:^(YDUnsafeAuthResponse response) {
+        NSString *issue = [PDVPNManager sharedManager].lastTLSIssue ?: @"The identity of the server can't be verified.";
+        NSString *profileName = selNode.desc.length ? selNode.desc : selNode.server;
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"DANGEROUS!"
+                                                                       message:[NSString stringWithFormat:@"Profile “%@”\n\n%@", profileName, issue]
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Continue"
+                                                  style:UIAlertActionStyleDestructive
+                                                handler:^(UIAlertAction * _Nonnull action) {
+            response(YES);
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Save and Continue"
+                                                  style:UIAlertActionStyleDestructive
+                                                handler:^(UIAlertAction * _Nonnull action) {
+            [weakSelf saveTrustForProfile:selNode response:response];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                                  style:UIAlertActionStyleCancel
+                                                handler:^(UIAlertAction * _Nonnull action) {
+            response(NO);
+        }]];
+        [weakSelf presentViewController:alert animated:YES completion:nil];
     }];
+}
+
+-(void)saveTrustForProfile:(NodeModel *)profile response:(YDUnsafeAuthResponse)response {
+    if (![self.nodaArray containsObject:profile]) {
+        response(NO);
+        return;
+    }
+    if (!response(YES)) return;
+    profile.TLS = YES;
+    if (![[userNodeData shareInstance] saveProfiles:self.nodaArray]) {
+        profile.TLS = NO;
+        [self.view makeToast:@"Continuing once. The trust setting could not be saved." duration:3 position:CSToastPositionCenter];
+    }
 }
 
 -(void)showCreateView {
@@ -452,12 +480,13 @@ static NSString *const kSRPSavedLatencyKey = @"SRPProfileLatency";
     CreateVC * create = [CreateVC new];
     create.modalPresentationStyle = self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPad
         ? UIModalPresentationFormSheet : UIModalPresentationFullScreen;
-    [create createNodeBackResult:^(NodeModel * _Nonnull modal) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf.nodaArray addObject:modal];
-            [userNodeData shareInstance].nodeArray = weakSelf.nodaArray;
-            [weakSelf.homeTableview reloadData];
-        });
+    [create createNodeBackResult:^BOOL(NodeModel *modal) {
+        NSMutableArray *profiles = [weakSelf.nodaArray mutableCopy];
+        [profiles addObject:modal];
+        if (![[userNodeData shareInstance] saveProfiles:profiles]) return NO;
+        weakSelf.nodaArray = profiles;
+        [weakSelf.homeTableview reloadData];
+        return YES;
     }];
     [self presentViewController:create animated:YES completion:nil];
 }
@@ -493,9 +522,14 @@ static NSString *const kSRPSavedLatencyKey = @"SRPProfileLatency";
             completion(NO);
             return;
         }
-        [CheckConnectData deleteStoredSecretsOfProfile:self2.nodaArray[indexPath.row]];
-        [self2.nodaArray removeObjectAtIndex:indexPath.row];
-        [userNodeData shareInstance].nodeArray = self2.nodaArray;
+        NSMutableArray *profiles = [self2.nodaArray mutableCopy];
+        [profiles removeObjectAtIndex:indexPath.row];
+        if (![[userNodeData shareInstance] saveProfiles:profiles]) {
+            [self2.view makeToast:@"Couldn’t save the profile list." duration:3 position:CSToastPositionCenter];
+            completion(NO);
+            return;
+        }
+        self2.nodaArray = profiles;
         [self2 saveLatency];   // drops the deleted profile's result
         if (self2.selectIndex == indexPath.row) {
             self2.selectIndex = -1;

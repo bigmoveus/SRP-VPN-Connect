@@ -52,16 +52,20 @@ static NodeModel * modal = nil;
 // The ivars, because getters such as nodeName and port give a fallback that a copy must not store.
 -(id)copyWithZone:(NSZone*)zone {
     NodeModel *copy = [[NodeModel allocWithZone:zone] init];
+    [copy replaceContentsWithProfile:self];
+    return copy;
+}
+
+-(void)replaceContentsWithProfile:(NodeModel *)profile {
     unsigned int count = 0;
     Ivar *ivars = class_copyIvarList(NodeModel.class, &count);
     for (unsigned int i = 0; i < count; i++) {
         NSString *name = @(ivar_getName(ivars[i]));
-        [copy setValue:[self valueForKey:name] forKey:name];
+        [self setValue:[profile valueForKey:name] forKey:name];
     }
     free(ivars);
     // The one field edited inside its own object
-    copy->_eapConfig = [SRPEapConfig fromDictionary:[self.eapConfig toDictionary]];
-    return copy;
+    _eapConfig = [SRPEapConfig fromDictionary:[profile.eapConfig toDictionary]];
 }
 
 -(SRPEapConfig*)eapConfig {
@@ -127,6 +131,7 @@ static NodeModel * modal = nil;
 }
 
 -(void)clearWireGuardSettings {
+    _wgSecretRef = nil;
     _wgConfig = _wgPrivateKey = _wgPeerPublicKey = _wgPresharedKey = _wgAddress = _wgDNS = _wgAllowedIPs = nil;
     _wgI1 = _wgI2 = _wgI3 = _wgI4 = _wgI5 = nil;
     _wgH1 = _wgH2 = _wgH3 = _wgH4 = nil;
