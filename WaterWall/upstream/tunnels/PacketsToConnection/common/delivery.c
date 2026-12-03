@@ -46,58 +46,70 @@ void ptcOpenLineTask(tunnel_t *t, line_t *l)
     ptcNextGateLeave(t);
 }
 
-static bool ptcQueueUdpStartup(ptc_lstate_t *ls, sbuf_t *buf)
+/* Bound retained allocation as well as payload. A short or empty datagram can
+ * still own a whole pool buffer. Refusal leaves the caller owning its buffer. */
+static bool ptcQueueInitialUdp(ptc_lstate_t *ls, sbuf_t *buf)
 {
     enum
     {
-        kUdpStartupMaxBytes     = 64U * 1024U,
-        kUdpStartupMaxDatagrams = 64U
+        kMaxDatagrams = 64,
+        kMaxBytes     = 64 * 1024,
+        kMaxCharge    = 1024 * 1024
     };
-    if (ls->udp_delivery_started)
-    {
-        return false;
-    }
-    const uint32_t length = sbufGetLength(buf);
-    if (length > kUdpStartupMaxBytes || ls->udp_pending_bytes > kUdpStartupMaxBytes - length ||
-        bufferqueueGetEntryCount(&ls->udp_pending) >= kUdpStartupMaxDatagrams ||
-        ! bufferqueueTryPushBack(&ls->udp_pending, &buf))
+    buffer_queue_t *queue = &ls->udp_startup;
+    const size_t    bytes = sbufGetLength(buf);
+    size_t          charge;
+    if (bufferqueueGetEntryCount(queue) >= kMaxDatagrams || bytes > kMaxBytes ||
+        bufferqueueGetLength(queue) > kMaxBytes - bytes || ! sbufTryGetQueueCharge(buf, &charge) ||
+        charge > kMaxCharge || bufferqueueGetCharge(queue) > kMaxCharge - charge ||
+        ! bufferqueueTryPushBack(queue, &buf))
     {
         LOGD("PacketsToConnection: UDP startup queue is full; dropping a datagram");
         return false;
     }
-    ls->udp_pending_bytes += length;
     return true;
 }
 
-void ptcFlushInitialUdp(tunnel_t *t, line_t *l)
+static void ptcFlushInitialUdp(tunnel_t *t, line_t *l)
 {
-    if (! lineIsAlive(l))
+    if (! ptcNextGateEnter(t))
     {
+        ptcCloseLineForStop(t, l);
         return;
     }
-    lineRef(l);
     ptc_lstate_t *ls = lineGetState(l, t);
-    while (ls->udp_pending_bytes > 0 && ! ls->read_paused)
+    while (! ls->read_paused && bufferqueueGetEntryCount(&ls->udp_startup) != 0)
     {
-        sbuf_t *buf = bufferqueuePopFront(&ls->udp_pending);
-        if (buf == NULL)
+        if (! ptcEnsureNextInit(t, l, ls))
         {
-            ls->udp_pending_bytes = 0;
-            break;
+            ptcNextGateLeave(t);
+            return;
         }
-        ls->udp_pending_bytes -= sbufGetLength(buf);
-        const line_task_submit_result_e result = lineScheduleTaskWithBuf(l, ptcDeliverPayloadTask, t, buf, NULL);
-        if (result != kLineTaskSubmitAcceptedAsync)
+        sbuf_t *buf       = bufferqueuePopFront(&ls->udp_startup);
+        ls->udp_delivered = true;
+        if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, buf))
         {
-            LOGD("PacketsToConnection: queued UDP startup delivery was rejected (%d)", (int) result);
+            ptcNextGateLeave(t);
+            return;
         }
-        if (! lineIsAlive(l))
-        {
-            break;
-        }
-        ls = lineGetState(l, t);
     }
-    lineUnref(l);
+    ls->udp_flush_pending = false;
+    ptcNextGateLeave(t);
+}
+
+void ptcResumeInitialUdp(tunnel_t *t, line_t *l, ptc_lstate_t *ls)
+{
+    if (ls->udp_flush_pending || bufferqueueGetEntryCount(&ls->udp_startup) == 0)
+        return;
+
+    /* Post one flush. Ingress already ahead of it in the worker queue must join
+     * the same FIFO. Keep the flag through callbacks that can pause/resume. */
+    ls->udp_flush_pending = true;
+    if (lineScheduleTask(l, ptcFlushInitialUdp, t, NULL) != kLineTaskSubmitAcceptedAsync)
+    {
+        ls->udp_flush_pending = false;
+        bufferqueueDestroy(&ls->udp_startup);
+    }
 }
 
 void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -135,16 +147,14 @@ void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
             ptcNextGateLeave(t);
             return;
         }
-        if (ls->read_paused)
+        if (ls->read_paused || ls->udp_flush_pending)
         {
-            if (! ptcQueueUdpStartup(ls, buf))
-            {
+            if ((ls->read_paused && ls->udp_delivered) || ! ptcQueueInitialUdp(ls, buf))
                 lineReuseBuffer(l, buf);
-            }
             ptcNextGateLeave(t);
             return;
         }
-        ls->udp_delivery_started = true;
+        ls->udp_delivered = true;
     }
 
     if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, buf))

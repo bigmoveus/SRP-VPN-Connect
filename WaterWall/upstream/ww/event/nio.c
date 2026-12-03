@@ -179,7 +179,8 @@ static void nio_connect(wio_t *io)
         io->error = socketERRNO();
         int       socket_error = 0;
         socklen_t error_len    = sizeof(socket_error);
-        if (getsockopt(wioGetFD(io), SOL_SOCKET, SO_ERROR, &socket_error, &error_len) == 0 && socket_error != 0)
+        if (getsockopt(wioGetFD(io), SOL_SOCKET, SO_ERROR, (char *) &socket_error, &error_len) == 0 &&
+            socket_error != 0)
         {
             io->error = socket_error;
         }

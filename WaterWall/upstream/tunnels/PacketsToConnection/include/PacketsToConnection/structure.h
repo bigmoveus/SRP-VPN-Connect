@@ -234,17 +234,19 @@ typedef struct ptc_lstate_s
     };
 
     interface_route_context_t *route_ctx;
-    buffer_queue_t             pause_queue;
-    sbuf_ack_queue_t           ack_queue;
+    union {
+        buffer_queue_t pause_queue; /* TCP output retained for a later write. */
+        buffer_queue_t udp_startup; /* UDP input awaiting its first delivery. */
+    };
+    sbuf_ack_queue_t ack_queue;
     /* Owner-worker receive bytes awaiting one deferred Payload. The line owns
      * this buffer until the task detaches it; the scheduler owns only its line
      * reference. At most TCP_WND bytes may join the pending delivery. */
     sbuf_t *rx_delivery;
 
-    wtimer_t      *udp_idle_timer;
-    buffer_queue_t udp_pending;
-    uint32_t       udp_pending_bytes;
-    bool           udp_delivery_started;
+    wtimer_t *udp_idle_timer;
+    bool      udp_delivered;
+    bool      udp_flush_pending;
     /*
      * Exact bytes this line still owns for acknowledgement or retry: the sum of
      * `total` over every live `ack_queue` record. `pause_queue` alone is not that
@@ -396,7 +398,7 @@ void ptcCancelUdpIdleTimer(ptc_lstate_t *ls);
 bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls);
 void ptcOpenLineTask(tunnel_t *t, line_t *l);
 void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf);
-void ptcFlushInitialUdp(tunnel_t *t, line_t *l);
+void ptcResumeInitialUdp(tunnel_t *t, line_t *l, ptc_lstate_t *ls);
 void ptcCloseLineTask(tunnel_t *t, line_t *l);
 void ptcResumeUpstreamTask(tunnel_t *t, line_t *l);
 void ptcWriteRetryTask(tunnel_t *t, line_t *l);

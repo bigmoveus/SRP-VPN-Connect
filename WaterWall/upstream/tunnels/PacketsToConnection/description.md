@@ -336,7 +336,7 @@ refusals to identify which resource needs attention before changing a limit.
   heap allocation the largest class is 16 KiB including overhead, which silently dropped every valid misaligned
   IPv4 packet above roughly that size while the aligned path beside it had no such ceiling
 - ICMP is not implemented
-- UDP pause is lossy, not queued
+- UDP flows have a bounded startup queue. After the first upstream payload, new datagrams arriving during a pause are dropped
 - IPv4 route/netif contexts are created on demand per packet worker, not per destination IP, and are not currently exposed as a tuning surface
 - each worker engine has 255 netif indices, shared by its loopback and attached nodes. Indices may coincide across
   engines; engine plus exact netif identifies an attachment. Capacity exhaustion refuses creation promptly
@@ -455,10 +455,11 @@ preallocated terminal-reconciliation registry, and then requests orderly shutdow
 not depend on the refused queue or on Stop discovering a still-registered flow. A later payload refusal is still an
 ordinary UDP drop because the timer already bounds the flow.
 
-Before the first successful upstream delivery, a paused flow retains its initial datagrams in FIFO order, capped at 64
-datagrams and 65,536 payload bytes. Resume schedules those datagrams through the ordinary owner-worker delivery path;
-close releases any that remain. Once upstream delivery has started, a pause still drops datagrams rather than creating an
-unbounded UDP queue. This preserves first-packet DNS handshakes without turning UDP into a reliable stream.
+Before the first payload reaches the next node, a paused UDP flow keeps up to 64 datagrams,
+65,536 payload bytes and 1 MiB of buffer allocation charge. A datagram that exceeds any remaining
+limit is dropped. Resume posts one FIFO flush on the owner worker. Already queued datagrams,
+including empty ones, keep their boundaries and order across another Pause. If the worker refuses
+the flush or the flow closes, it releases the queued datagrams.
 
 Downstream payload from the next tunnel is sent back through the connected UDP PCB, using the original local destination address and port as the packet source.
 
@@ -576,8 +577,8 @@ UDP has no true stream backpressure model.
 Current behavior:
 
 - downstream `Pause` marks the flow paused
-- inbound UDP datagrams received while paused are dropped
-- downstream `Resume` clears the paused state
+- after the first upstream payload, new inbound UDP datagrams received while paused are dropped
+- downstream `Resume` clears the paused state and posts one owner-worker flush for any queued startup datagrams
 - downstream application payloads are limited to the IPv4 UDP maximum of `65507` bytes; larger buffers are dropped
   without narrowing through lwIP's 16-bit APIs, while an empty UDP payload remains a valid header-only datagram
 
