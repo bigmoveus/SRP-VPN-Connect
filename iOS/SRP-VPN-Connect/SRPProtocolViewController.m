@@ -56,7 +56,8 @@
 
 + (void)applyProtocol:(NSString *)type toModel:(NodeModel *)model {
     // Each protocol keeps its own WireGuard keys and settings; a profile moved to another protocol starts without them.
-    if (![type isEqualToString:model.protocolType]) [model clearWireGuardSettings];
+    BOOL changedProtocol = ![type isEqualToString:model.protocolType];
+    if (changedProtocol) [model clearWireGuardSettings];
     model.protocolType = type;
     model.nodeName = nil;   // the getter derives the name from the protocol
     // Protocol-specific defaults (same as the old action sheet)
@@ -74,6 +75,11 @@
         model.aetherScan = @"balanced";
     } else if ([type isEqualToString:@"waterwall"]) {
         // The input hint alone, until a file is imported or nodes are inserted
+        if (changedProtocol) {
+            model.username = nil;
+            model.password = nil;
+            model.passwordKey = nil;
+        }
         model.waterwallConfigJSON = nil;
         model.waterwallChainJSON = [SRPWaterWallNodeChain JSONWithDocument:[SRPWaterWallNodeChain emptyDocument]];
         [model syncWaterWallServer];

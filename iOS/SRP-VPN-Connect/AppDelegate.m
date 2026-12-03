@@ -3,6 +3,7 @@
 #import <SRPCore/SRPGeoIPDatabase.h>
 #import <IQKeyboardManager.h>
 #import <SRPParser/SRPParser.h>
+#import "SSLog.h"
 #import "userNodeData.h"
 
 @interface AppDelegate ()
@@ -22,6 +23,8 @@
     };
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(installedVPNConfigurationDidChange:)
                                               name:@"SRPInstalledVPNConfigurationDidChange" object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(vpnPreparationDidFail:)
+                                              name:SRPVPNPreparationDidFailNotification object:nil];
     [profiles retryRetiredCredentials];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSError *error = nil;
@@ -45,6 +48,13 @@
 
 - (void)installedVPNConfigurationDidChange:(NSNotification *)notification {
     [[userNodeData shareInstance] retryRetiredCredentials];
+}
+
+- (void)vpnPreparationDidFail:(NSNotification *)notification {
+    if (SRPBeginConnectionLog(SRPConnectionLogURL())) {
+        SSLogE(@"VPN preparation failed: %@", notification.userInfo[@"message"]);
+        SRPEndConnectionLog();
+    }
 }
 
 

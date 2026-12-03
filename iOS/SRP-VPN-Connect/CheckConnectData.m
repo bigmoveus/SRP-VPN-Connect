@@ -185,6 +185,9 @@ static NSString *SRPStoreProfileSecret(NSString *value, NSString *existing, NSMu
         NSString *key = SRPStoreProfileSecret(modal.proxyPassword, modal.proxyPasswordRef, staged);
         if (!key) return nil;
         modal.proxyPasswordRef = key;
+    } else if (modal.proxyPassword != nil) {
+        // An explicitly cleared field drops its reference when the profile list commits.
+        modal.proxyPasswordRef = nil;
     }
     NSString *proxyMode = modal.proxyMode == 1 ? @"manual" : modal.proxyMode == 2 ? @"auto" : @"none";
     d[@"proxy_mode"] = proxyMode;
@@ -250,6 +253,11 @@ static NSDictionary *SRPSwitchableDocument(NodeModel *profile) {
 +(NSDictionary*)connectParametersForProfile:(NodeModel*)profile amongProfiles:(NSArray<NodeModel*>*)profiles {
     NSMutableDictionary *parameters = [[self checkConnectParmer:profile] mutableCopy];
     if (!parameters) return nil;
+    NSString *license = parameters[@"ae_license"];
+    if (license.length) {
+        if (![[SRPKeychain passwordForKey:profile.aetherLicenseRef] isEqualToString:license]) return nil;
+        parameters[@"ae_license_ref"] = profile.aetherLicenseRef;
+    }
     NSArray<NSDictionary*> *fallbacks = [self waterWallFallbacksForProfile:profile amongProfiles:profiles];
     if (fallbacks.count > 0) parameters[@"ww_fallbacks"] = fallbacks;
     return parameters;

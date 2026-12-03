@@ -237,12 +237,16 @@ static uint16_t checksum(const uint8_t *bytes, size_t length) {
 }
 
 static size_t makeDnsQuery(test_state_t *state, uint8_t *packet) {
+  static const uint8_t question[] = {
+      7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0,
+      0, 1, 0, 1,
+  };
   state->dns_id = htons(state->expected_response_id);
-  uint8_t dns[12 + 13 + 4] = {0};
+  uint8_t dns[12 + sizeof(question)] = {0};
   memcpy(dns, &state->dns_id, 2);
   dns[2] = 1;
   dns[5] = 1;
-  memcpy(dns + 12, "\x07example\x03com\x00\x00\x01\x00\x01", 17);
+  memcpy(dns + 12, question, sizeof(question));
   const size_t dns_length = sizeof(dns);
   memset(packet, 0, 28);
   packet[0] = 0x45;

@@ -20,8 +20,10 @@
 @property (nonatomic, strong) SRPOpenVPNClient *ovpnClient;  // non-nil while an OpenVPN session is active
 @property (nonatomic, strong) SRPWireGuardClient *wgClient;  // non-nil while a WireGuard session is active
 @property (nonatomic, strong) SRPAetherClient *aeClient;    // non-nil while an Aether session is active
-@property (nonatomic, strong) SRPWaterWallClient *wwClient;
-@property (nonatomic) NSInteger wwReadGeneration;
+@property (atomic, strong) SRPWaterWallClient *wwClient;
+@property (nonatomic, strong) dispatch_queue_t wwLifecycleQueue;
+@property (nonatomic, copy) void (^wwStartCompletion)(NSError *);
+@property (atomic) NSInteger wwReadGeneration;
 @property (nonatomic) BOOL wwReadInFlight;
 @property (nonatomic) NSUInteger wwReadRequestID;
 
@@ -46,6 +48,7 @@ static uint64_t SRPFootprintBytes(void);
     self = [super init];
     if (self) {
         [PDVPNManager setGroupID:@"group.tr.com.srp.vpn"];
+        _wwLifecycleQueue = dispatch_queue_create("srp.waterwall.provider", DISPATCH_QUEUE_SERIAL);
     }
     return self;
 }
@@ -544,7 +547,13 @@ static uint64_t SRPFootprintBytes(void);
     ovpn.profileText = [v[@"profile_ref"] length] ? [SRPKeychain passwordForKey:[v[@"profile_ref"] stringByRemovingPercentEncoding]] :
         [v[@"profile"] stringByRemovingPercentEncoding];  // previously installed configurations
     if (ovpn.profileText.length == 0) {
-        completionHandler([NSError errorWithDomain:@"SRPVPN" code:-3 userInfo:@{NSLocalizedDescriptionKey: @"No .ovpn profile is stored in this VPN profile. Import one in the profile editor."}]);
+        NSString *message = @"No .ovpn profile is stored in this VPN profile. Import one in the profile editor.";
+        NSUserDefaults *shared = [[NSUserDefaults alloc] initWithSuiteName:@"group.tr.com.srp.vpn"];
+        [shared setObject:@{@"message": message, @"date": NSDate.date} forKey:@"SRPLastError"];
+        SRPBeginConnectionLog(SRPConnectionLogURL());
+        SSLogE(@"OpenVPN: %@", message);
+        SRPEndConnectionLog();
+        completionHandler([NSError errorWithDomain:@"SRPVPN" code:-3 userInfo:@{NSLocalizedDescriptionKey: message}]);
         return;
     }
     // Server and Port start as the profile's first remote line; changed in the editor, they replace it
@@ -750,7 +759,7 @@ static uint64_t SRPFootprintBytes(void);
 
 #pragma mark - Aether Protocol
 
--(void)startAetherWithOptions:(NSDictionary *)v completionHandler:(void (^)(NSError *))completionHandler {
+-(void)startAetherWithOptions:(NSDictionary *)v license:(NSString *)license completionHandler:(void (^)(NSError *))completionHandler {
 #if DEBUG
     [self debugTlsProbe:@"162.159.198.2"];   // raw BSD TLS probe, engine-free
 #else
@@ -765,7 +774,7 @@ static uint64_t SRPFootprintBytes(void);
     ae.identityDir = dir;
     ae.transport = [v[@"ae_transport"] length] > 0 ? v[@"ae_transport"] : @"masque";
     ae.scanProfile = [v[@"ae_scan"] length] > 0 ? v[@"ae_scan"] : @"balanced";
-    ae.licenseKey = [v[@"ae_license"] stringByRemovingPercentEncoding];
+    ae.licenseKey = license ?: [v[@"ae_license"] stringByRemovingPercentEncoding];
     ae.torMode = v[@"ae_tor"];
     ae.fragMode = [v[@"tls_frag"] integerValue];
     ae.fragMin = [v[@"tls_frag_first"] integerValue];
@@ -941,6 +950,11 @@ static BOOL SRPWWLocalPortIsFree(uint16_t port) {
     candidate.endpointIPs = endpointIPs;
     candidate.remoteAddress = endpoints.firstObject[@"host"] ?: @"127.0.0.1";
     if (![input isEqualToString:SRPWaterWallInputTUN]) {
+        if ([input isEqualToString:SRPWaterWallInputHTTP] && !candidate.probeTCP && candidate.probeUDP &&
+            [SRPWaterWallNodeChain branchNodesOfDocument:document].count == 0) {
+            *failure = @"This WaterWall profile carries UDP only. Choose System VPN (TUN) or SOCKS5 in Settings → WaterWall Input.";
+            return nil;
+        }
         uint16_t port = (uint16_t)[SRPWaterWallNodeChain portForInput:input];
         if (!SRPWWLocalPortIsFree(port)) {
             *failure = [NSString stringWithFormat:@"127.0.0.1:%u is in use by another app, so the local %@ proxy cannot listen there. "
@@ -1063,7 +1077,29 @@ static BOOL SRPWWLocalPortIsFree(uint16_t port) {
     return candidate;
 }
 
+- (void)finishWaterWallStartup:(NSError *)error {
+    void (^completion)(NSError *) = self.wwStartCompletion;
+    if (completion == nil) return;
+    self.wwStartCompletion = nil;
+    NSUserDefaults *shared = [[NSUserDefaults alloc] initWithSuiteName:@"group.tr.com.srp.vpn"];
+    if (error) {
+        SSLogE(@"WaterWall: startup failed: %@", error.localizedDescription);
+        [shared setObject:@{@"message": error.localizedDescription, @"date": NSDate.date} forKey:@"SRPLastError"];
+    } else {
+        SSLogM(@"WaterWall: tunnel network settings applied");
+        [shared removeObjectForKey:@"SRPLastError"];
+    }
+    completion(error);
+}
+
 - (void)startWaterWallWithOptions:(NSDictionary *)v completionHandler:(void (^)(NSError *))completionHandler {
+    dispatch_async(self.wwLifecycleQueue, ^{
+        self.wwStartCompletion = completionHandler;
+        [self startWaterWallWithOptions:v];
+    });
+}
+
+- (void)startWaterWallWithOptions:(NSDictionary *)v {
     SRPBeginConnectionLog(SRPConnectionLogURL());
     SRPWaterWallClient *client = [SRPWaterWallClient new];
     client.logLevel = [v[@"log_level"] isEqualToString:@"debug"] ? SSLogLevelDebug :
@@ -1093,12 +1129,8 @@ static BOOL SRPWWLocalPortIsFree(uint16_t port) {
     NSString *failure = nil;
     SRPWaterWallCandidate *selected = [self waterWallCandidateWithOptions:v resolver:client failure:&failure];
     if (selected == nil) {
-        SSLogE(@"WaterWall: startup failed: %@", failure);
-        // The app shows this reason after the VPN ends, as it shows a failed connection's
-        [[[NSUserDefaults alloc] initWithSuiteName:@"group.tr.com.srp.vpn"] setObject:@{@"message": failure, @"date": NSDate.date}
-                                                                                 forKey:@"SRPLastError"];
+        [self finishWaterWallStartup:[NSError errorWithDomain:@"SRPVPN" code:-3 userInfo:@{NSLocalizedDescriptionKey: failure}]];
         SRPEndConnectionLog();
-        completionHandler([NSError errorWithDomain:@"SRPVPN" code:-3 userInfo:@{NSLocalizedDescriptionKey: failure}]);
         return;
     }
     SSLogM(@"WaterWall: profile parsed");
@@ -1126,82 +1158,93 @@ static BOOL SRPWWLocalPortIsFree(uint16_t port) {
     client.coreJSON = [SRPWaterWallChainConfig coreJSONWithLogLevel:client.logLevel];
     self.wwClient = client;
 
-    __block BOOL finished = NO;
-    NSUserDefaults *shared = [[NSUserDefaults alloc] initWithSuiteName:@"group.tr.com.srp.vpn"];
-    void (^finish)(NSError *) = ^(NSError *error) {
-        if (finished) return;
-        finished = YES;
-        if (error) {
-            SSLogE(@"WaterWall: startup failed: %@", error.localizedDescription);
-            [shared setObject:@{@"message": error.localizedDescription, @"date": [NSDate date]} forKey:@"SRPLastError"];
-        } else {
-            SSLogM(@"WaterWall: tunnel network settings applied");
-            [shared removeObjectForKey:@"SRPLastError"];
-        }
-        completionHandler(error);
-    };
     __weak PacketTunnelProvider *weakSelf = self;
+    __weak SRPWaterWallClient *weakClient = client;
+    dispatch_queue_t lifecycle = self.wwLifecycleQueue;
+    client.reconnectingCallback = ^{
+        dispatch_async(lifecycle, ^{
+            PacketTunnelProvider *provider = weakSelf;
+            SRPWaterWallClient *active = weakClient;
+            if (active && provider.wwClient == active && provider.wwStartCompletion == nil) provider.reasserting = YES;
+        });
+    };
     SSLogM(@"WaterWall: starting client");
     [client startWithOutputCallback:^(NSData *packet, int family) {
+        PacketTunnelProvider *provider = weakSelf;
+        SRPWaterWallClient *active = weakClient;
+        if (active == nil || provider.wwClient != active) return;
         g_wwOutPackets++;
         if (g_wwOutPackets <= 20 || g_wwOutPackets % 100 == 0) logIPv4(@"ww-to-phone", packet, g_wwOutPackets);
-        [weakSelf.packetFlow writePackets:@[packet] withProtocols:@[@(family)]];
+        [provider.packetFlow writePackets:@[packet] withProtocols:@[@(family)]];
     } networkSettingsCallback:^(NEPacketTunnelNetworkSettings *setting, void (^applied)(NSError *error)) {
-        [weakSelf setTunnelNetworkSettings:setting completionHandler:^(NSError *error) {
-            if (error) SSLogE(@"WaterWall: setTunnelNetworkSettings failed: %@", error);
-            applied(error);
-            if (error) return finish(error);
-            weakSelf.wwReadGeneration++;
-            SSLogM(@"WaterWall read generation advanced to %ld", (long)weakSelf.wwReadGeneration);
-            [weakSelf readPacketsWWForGeneration:weakSelf.wwReadGeneration];
-            finish(nil);
-        }];
-    } connectedCallback:nil failureCallback:^(NSString *reason) {
-        NSError *error = [NSError errorWithDomain:@"SRPVPN" code:-1 userInfo:@{NSLocalizedDescriptionKey: reason}];
-        if (finished) {
-            [shared setObject:@{@"message": error.localizedDescription, @"date": NSDate.date} forKey:@"SRPLastError"];
-            [weakSelf cancelTunnelWithError:error];
-        } else {
-            finish(error);
-        }
+        dispatch_async(lifecycle, ^{
+            PacketTunnelProvider *provider = weakSelf;
+            SRPWaterWallClient *active = weakClient;
+            if (active == nil || provider.wwClient != active) {
+                applied([NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil]);
+                return;
+            }
+            [provider setTunnelNetworkSettings:setting completionHandler:applied];
+        });
+    } connectedCallback:^{
+        dispatch_async(lifecycle, ^{
+            PacketTunnelProvider *provider = weakSelf;
+            SRPWaterWallClient *active = weakClient;
+            if (active == nil || provider.wwClient != active) return;
+            provider.reasserting = NO;
+            provider.wwReadGeneration++;
+            SSLogM(@"WaterWall read generation advanced to %ld", (long)provider.wwReadGeneration);
+            [provider readPacketsWWForGeneration:provider.wwReadGeneration];
+            [provider finishWaterWallStartup:nil];
+        });
+    } failureCallback:^(NSString *reason) {
+        dispatch_async(lifecycle, ^{
+            PacketTunnelProvider *provider = weakSelf;
+            SRPWaterWallClient *active = weakClient;
+            if (active == nil || provider.wwClient != active) return;
+            NSError *error = [NSError errorWithDomain:@"SRPVPN" code:-1 userInfo:@{NSLocalizedDescriptionKey: reason}];
+            if (provider.wwStartCompletion) {
+                [provider finishWaterWallStartup:error];
+                return;
+            }
+            NSUserDefaults *shared = [[NSUserDefaults alloc] initWithSuiteName:@"group.tr.com.srp.vpn"];
+            [shared setObject:@{@"message": reason, @"date": NSDate.date} forKey:@"SRPLastError"];
+            [provider cancelTunnelWithError:error];
+        });
     }];
 }
 
 - (void)finishWWReadRequest:(NSUInteger)requestID {
-    @synchronized (self) {
-        if (self.wwReadRequestID != requestID) return;
-        self.wwReadInFlight = NO;
-    }
+    if (self.wwReadRequestID != requestID) return;
+    self.wwReadInFlight = NO;
     [self readPacketsWWForGeneration:self.wwReadGeneration];
 }
 
 - (void)readPacketsWWForGeneration:(NSInteger)generation {
-    if (generation != self.wwReadGeneration) return;
+    if (generation != self.wwReadGeneration || self.wwReadInFlight) return;
     SRPWaterWallClient *client = self.wwClient;
     if (client == nil) return;
-    NSUInteger requestID;
-    @synchronized (self) {
-        if (self.wwReadInFlight) return;
-        self.wwReadInFlight = YES;
-        requestID = ++self.wwReadRequestID;
-    }
+    self.wwReadInFlight = YES;
+    NSUInteger requestID = ++self.wwReadRequestID;
     [self.packetFlow readPacketsWithCompletionHandler:^(NSArray<NSData *> *packets, NSArray<NSNumber *> *protocols) {
-        if (generation != self.wwReadGeneration || client != self.wwClient) {
-            SSLogM(@"WaterWall read generation changed from %ld to %ld", (long)generation, (long)self.wwReadGeneration);
-            [self finishWWReadRequest:requestID];
-            return;
-        }
-        NSMutableArray<NSData *> *validPackets = [NSMutableArray arrayWithCapacity:packets.count];
-        for (NSInteger i = 0; i < packets.count; i++) {
-            int family = protocols[i].intValue;
-            if (family != AF_INET) continue;
-            g_wwInPackets++;
-            if (g_wwInPackets <= 20 || g_wwInPackets % 100 == 0) logIPv4(@"ww-from-phone", packets[i], g_wwInPackets);
-            [validPackets addObject:packets[i]];
-        }
-        [client injectPackets:validPackets completion:^{
-            [self finishWWReadRequest:requestID];
-        }];
+        dispatch_async(self.wwLifecycleQueue, ^{
+            if (generation != self.wwReadGeneration || client != self.wwClient) {
+                SSLogM(@"WaterWall read generation changed from %ld to %ld", (long)generation, (long)self.wwReadGeneration);
+                [self finishWWReadRequest:requestID];
+                return;
+            }
+            NSMutableArray<NSData *> *validPackets = [NSMutableArray arrayWithCapacity:packets.count];
+            for (NSUInteger i = 0; i < packets.count; i++) {
+                int family = protocols[i].intValue;
+                if (family != AF_INET) continue;
+                g_wwInPackets++;
+                if (g_wwInPackets <= 20 || g_wwInPackets % 100 == 0) logIPv4(@"ww-from-phone", packets[i], g_wwInPackets);
+                [validPackets addObject:packets[i]];
+            }
+            [client injectPackets:validPackets completion:^{
+                dispatch_async(self.wwLifecycleQueue, ^{ [self finishWWReadRequest:requestID]; });
+            }];
+        });
     }];
 }
 
@@ -1390,6 +1433,26 @@ static void SRPTunnelLogOpen(void) {
 
     ss = [self parse:uri];
     NSString *scheme = ss[@"xx"];
+    NSString *passwordKey = options[@"password_key"];
+    NSString *licenseKey = options[@"ae_license_ref"];
+    NSString *password = passwordKey.length > 0 ? [SRPKeychain passwordForKey:passwordKey] : nil;
+    NSString *license = licenseKey.length > 0 ? [SRPKeychain passwordForKey:licenseKey] : nil;
+    if ((passwordKey.length > 0 && password == nil) || (licenseKey.length > 0 && license == nil)) {
+#if !DEBUG
+        SRPTunnelLogOpen();
+#endif
+        NSString *message = @"The VPN profile’s saved credentials could not be read from the Keychain.";
+        NSUserDefaults *shared = [[NSUserDefaults alloc] initWithSuiteName:@"group.tr.com.srp.vpn"];
+        [shared setObject:@{@"message": message, @"date": NSDate.date} forKey:@"SRPLastError"];
+        SSLogE(@"%@", message);
+        completionHandler([NSError errorWithDomain:@"SRPVPN" code:-3 userInfo:@{NSLocalizedDescriptionKey: message}]);
+        return;
+    }
+    if (password != nil) {
+        NSMutableDictionary *parameters = [ss mutableCopy];
+        parameters[@"password"] = password;
+        ss = parameters;
+    }
     if ([scheme isEqualToString:@"sstp"]) {
         return [self startSSTPWithOptions:ss completionHandler:completionHandler];
     }
@@ -1407,7 +1470,7 @@ static void SRPTunnelLogOpen(void) {
     }
     // A configuration saved for Aether's Private mode must not go to WARP directly: it ends below as an unknown one
     if ([scheme isEqualToString:@"aether"] && ![ss[@"ae_mode"] isEqualToString:@"private"]) {
-        return [self startAetherWithOptions:ss completionHandler:completionHandler];
+        return [self startAetherWithOptions:ss license:license completionHandler:completionHandler];
     }
     if ([scheme isEqualToString:@"wireguard"] || [scheme isEqualToString:@"amnezia"]) {
         return [self startWireGuardWithOptions:ss completionHandler:completionHandler];
@@ -1433,24 +1496,29 @@ static void SRPTunnelLogOpen(void) {
     self.wgClient = nil;
     [self.aeClient closeAndWait];   // stop the Aether engine and bridge
     self.aeClient = nil;
-    self.wwReadGeneration++;
-    @synchronized (self) {
+    dispatch_async(self.wwLifecycleQueue, ^{
+        self.wwReadGeneration++;
         self.wwReadRequestID++;
         self.wwReadInFlight = NO;
-    }
-    [self.wwClient closeAndWait];
-    SRPEndConnectionLog();
-    self.wwClient = nil;
-    BOOL v = self.sstpActive && [[lwIP shared] close];
-    self.sstpActive = NO;
-    if (v) {
-        sleep(1);
-    }
-    // Keep the log for post-mortem reading; only cap its size
-    fflush(stdout);
-    fflush(stderr);
-    SRPCapConnectionLog(SRPConnectionLogURL());
-    completionHandler();
+        SRPWaterWallClient *client = self.wwClient;
+        self.wwClient = nil;
+        [client closeAndWait];
+        if (client) self.reasserting = NO;
+        void (^startup)(NSError *) = self.wwStartCompletion;
+        self.wwStartCompletion = nil;
+        if (startup) startup([NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil]);
+        SRPEndConnectionLog();
+        BOOL v = self.sstpActive && [[lwIP shared] close];
+        self.sstpActive = NO;
+        if (v) {
+            sleep(1);
+        }
+        // Keep the log for post-mortem reading; only cap its size
+        fflush(stdout);
+        fflush(stderr);
+        SRPCapConnectionLog(SRPConnectionLogURL());
+        completionHandler();
+    });
 }
 
 - (void)handleAppMessage:(NSData *)messageData completionHandler:(void (^)(NSData *))completionHandler {
@@ -1548,8 +1616,13 @@ static void SRPTunnelLogOpen(void) {
         [self.ovpnClient pauseForSleep];
         [self.wgClient pauseForSleep];
         [self.aeClient pauseForSleep];
-        [self.wwClient pauseForSleep];
         if (self.sstpActive) [[lwIP shared] pauseForSleep];
+        SRPWaterWallClient *client = self.wwClient;
+        if (client) {
+            dispatch_queue_t lifecycle = self.wwLifecycleQueue;
+            [client pauseForSleepWithCompletion:^{ dispatch_async(lifecycle, completionHandler); }];
+            return;
+        }
     }
     completionHandler();
 }

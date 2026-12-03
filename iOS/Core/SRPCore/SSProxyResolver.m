@@ -97,7 +97,6 @@ NSString * const SSProxyErrorDomain = @"SSProxyErrorDomain";
 
     // Auto (PAC)
     NSLog(@"[Y] Proxy mode: Auto");
-    NSLog(@"[Y] PAC URL: %@", pacURL);
     NSURL *url = [NSURL URLWithString:pacURL ?: @""];
     if (url == nil || !([url.scheme isEqualToString:@"http"] || [url.scheme isEqualToString:@"https"])) {
         done(nil, [self proxyError:@"Invalid PAC configuration (the PAC URL must be a http(s) URL)"]);

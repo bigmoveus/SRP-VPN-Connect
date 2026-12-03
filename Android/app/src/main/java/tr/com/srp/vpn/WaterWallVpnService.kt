@@ -342,30 +342,41 @@ class WaterWallVpnService : VpnService(), WaterWallClient.Host {
         for (node in chain) {
             // An HTTP CONNECT proxy carries TCP only, and an application with a fixed protocol carries that one
             val settings = node["settings"] as? Map<*, *>
-            val protocol = settings?.get("protocol") ?: settings?.get("proto")
+            val protocol = ((settings?.get("protocol") ?: settings?.get("proto")) as? String)?.lowercase()
             if (node["type"] == "HttpProxyClient") probeUdp = false
             if (node["type"] in applications && (protocol == "tcp" || protocol == "connect")) probeUdp = false
             if (node["type"] in applications && (protocol == "udp" || protocol == "udp-associate")) probeTcp = false
             if (node["type"] == "EncryptionClient") tunnelAddress = "10.44.0.4"
         }
-        probeUdp = probeUdp && chain.lastOrNull()?.get("type") == "TcpUdpConnector"
+        // A UDP-only application can carry datagrams over a TCP connection to its server.
+        if (probeTcp && chain.isNotEmpty() && chain.last().get("type") != "TcpUdpConnector") probeUdp = false
         // Packets reach the far end with this source address, which our packet servers expect
         if (!connections) tunnelAddress = "10.44.0.4"
         val localProxy = input.takeIf { it != NodeChain.INPUT_TUN }
         val localProxyPort = NodeChain.portForInput(input)
+        if (localProxy == NodeChain.INPUT_HTTP && !probeTcp && probeUdp && NodeChain.branchNodes(document).isEmpty()) {
+            failure("This WaterWall profile carries UDP only. Choose System VPN (TUN) or SOCKS5 in Settings → WaterWall Input.")
+            return null
+        }
         if (localProxy != null && !localPortIsFree(localProxyPort)) {
             failure("127.0.0.1:$localProxyPort is in use by another app, so the local ${if (localProxy == NodeChain.INPUT_SOCKS5) "SOCKS5" else "HTTP"} proxy cannot listen there. " +
                 "Stop that app's proxy or choose another input in Settings → WaterWall Input.")
             return null
         }
         val probeAddress = profile.probeIp.ifEmpty { "1.1.1.1" }
+        val configuredDnsProbe = profile.dnsProbeIp.ifEmpty { probeAddress }
+        val dnsProbeAddress = when {
+            fakeDns && probeTcp -> "198.18.0.2"
+            fakeDns && configuredDnsProbe == "198.18.0.2" -> probeAddress.takeUnless { it == "198.18.0.2" } ?: "1.1.1.1"
+            else -> configuredDnsProbe
+        }
         return WaterWallCandidate(
             name = profile.desc.ifEmpty { NodeChain.summary(document) },
             nodesJson = NodeChain.json(runtime),
             remoteAddress = endpoints.firstOrNull()?.first ?: "127.0.0.1",
             tunnelAddress = tunnelAddress,
             probeAddress = probeAddress,
-            dnsProbeAddress = if (fakeDns) "198.18.0.2" else profile.dnsProbeIp.ifEmpty { probeAddress },
+            dnsProbeAddress = dnsProbeAddress,
             probeTcp = probeTcp,
             // The probe asks a local proxy over TCP; what apps send over SOCKS5 UDP is theirs to check
             probeUdp = probeUdp && localProxy == null,

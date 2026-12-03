@@ -263,7 +263,7 @@ static const NSInteger kFieldAetherLicense = 33;
 }
 
 - (NSString *)waterWallValidationError {
-    return [SRPWaterWallNodeChain validationErrorForDocument:[self waterWallDocument]];
+    return [SRPWaterWallNodeChain validationErrorForProfileDocument:[self waterWallDocument]];
 }
 
 /// OpenVPN: the imported profile asks for interactive credentials
@@ -514,7 +514,7 @@ static const NSInteger kFieldAetherLicense = 33;
         case kFieldProxyAddress: self.modal.proxyAddress = field.text; break;
         case kFieldProxyPort: self.modal.proxyPort = field.text; break;
         case kFieldProxyUsername: self.modal.proxyUsername = field.text; break;
-        case kFieldProxyPassword: self.modal.proxyPassword = field.text; break;
+        case kFieldProxyPassword: self.modal.proxyPassword = field.text ?: @""; break;
         case kFieldPacURL: self.modal.pacURL = field.text; break;
         case kFieldRetryTimes: self.modal.retryTimes = field.text.integerValue; break;
         case kFieldCustomSni: self.modal.customSni = field.text; break;

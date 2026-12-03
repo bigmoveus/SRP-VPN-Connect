@@ -12,6 +12,8 @@
 #import "PDBase64.h"
 #import "YDURLRequestSerialization.h"
 
+NSNotificationName const SRPVPNPreparationDidFailNotification = @"SRPVPNPreparationDidFailNotification";
+
 static NSString * kApplicationVPNServerAddress = @"com.md.vpn.x.work";
 static NSString * kApplicationVPNLocalizedDescription = @"MDConnect";
 static NSString *const kYDApplicationDNSListKey = @"kYDApplicationDNSListKey";
@@ -460,7 +462,11 @@ static NSString *SRPAuthorityHost(NSString *host) {
 
 - (void)finishPreparationWithError:(NSString *)message generation:(NSUInteger)generation {
     if (generation != _connectionGeneration) return;
-    if (message) [_userDefaults setObject:@{@"message": message, @"date": NSDate.date} forKey:@"SRPLastError"];
+    if (message) {
+        NSDictionary *failure = @{@"message": message, @"date": NSDate.date};
+        [_userDefaults setObject:failure forKey:@"SRPLastError"];
+        [NSNotificationCenter.defaultCenter postNotificationName:SRPVPNPreparationDidFailNotification object:self userInfo:failure];
+    }
     _preparingStart = NO;
     _status = YDVPNStatusDisconnected;
     [self postConnectionStatus];
@@ -469,7 +475,8 @@ static NSString *SRPAuthorityHost(NSString *host) {
 
 - (void)startNextConfiguration {
     if (_savingStart || !_pendingStart) return;
-    NSDictionary *options = _pendingStart;
+    NSDictionary *options = _pendingStart[@"configuration"];
+    NSDictionary *launchOptions = _pendingStart[@"launchOptions"];
     NSUInteger generation = _connectionGeneration;
     _pendingStart = nil;
     _savingStart = YES;
@@ -497,7 +504,7 @@ static NSString *SRPAuthorityHost(NSString *host) {
                 self->_connectedURL = options[@"uri"];
                 NSError *startError = nil;
                 self->_preparingStart = NO;
-                if (![(NETunnelProviderSession *)manager.connection startVPNTunnelWithOptions:options andReturnError:&startError]) {
+                if (![(NETunnelProviderSession *)manager.connection startVPNTunnelWithOptions:launchOptions andReturnError:&startError]) {
                     return done(startError.localizedDescription ?: @"The VPN could not start.");
                 }
                 done(nil);
@@ -506,15 +513,27 @@ static NSString *SRPAuthorityHost(NSString *host) {
     }];
 }
 
-- (BOOL)queueConfiguration:(NSDictionary *)options generation:(NSUInteger)generation {
+- (BOOL)queueConfiguration:(NSDictionary *)options launchOptions:(NSDictionary *)launchOptions generation:(NSUInteger)generation {
     if (generation != _connectionGeneration || !_preparingStart) return NO;
     if (!options) {
         [self finishPreparationWithError:@"The VPN profile is incomplete." generation:generation];
         return NO;
     }
-    _pendingStart = options;
+    _pendingStart = @{@"configuration": options, @"launchOptions": launchOptions ?: options};
     [self startNextConfiguration];
     return YES;
+}
+
+- (BOOL)queueConfiguration:(NSDictionary *)options generation:(NSUInteger)generation {
+    return [self queueConfiguration:options launchOptions:nil generation:generation];
+}
+
+- (BOOL)queueConnectionWithOneTimeTrustForServer:(NSDictionary *)server generation:(NSUInteger)generation {
+    NSMutableDictionary *approved = [server mutableCopy];
+    approved[@"allowInsecure"] = @YES;
+    return [self queueConfiguration:[self configurationForServer:server]
+                      launchOptions:[self configurationForServer:approved]
+                        generation:generation];
 }
 
 -(void)connect:(NSString *)url {
@@ -593,9 +612,7 @@ static NSString *SRPAuthorityHost(NSString *host) {
                         [self finishPreparationWithError:nil generation:generation];
                         return NO;
                     }
-                    NSMutableDictionary *insecure = server.mutableCopy;
-                    insecure[@"allowInsecure"] = @YES;
-                    return [self queueConfiguration:[self configurationForServer:insecure] generation:generation];
+                    return [self queueConnectionWithOneTimeTrustForServer:server generation:generation];
                 };
                 auth(^BOOL(BOOL go) {
                     if (NSThread.isMainThread) return decision(go);
@@ -616,27 +633,30 @@ static NSString *SRPAuthorityHost(NSString *host) {
     return YES;
 }
 
--(NSDictionary *)waterWallConfigurationForServer:(NSDictionary *)server {
-    NSArray *keys = @[@"ww_chain_ref", @"ww_config", @"address", @"port", @"username", @"password", @"ww_probe_ip", @"ww_dns_probe_ip", @"sni",
-                      @"allowInsecure", @"ww_secret_ref", @"ww_outer_secret_ref", @"wg_conf",
-                      @"wg_private_key", @"wg_peer_public_key", @"wg_address",
-                      @"wg_keepalive", @"log_level", @"tls_frag", @"tls_frag_first",
-                      @"tls_frag_following", @"ww_fake_dns", @"ww_smart_routing", @"ww_geoip_db_path", @"ww_test_id",
-                      @"ww_outer_secret", @"auto_reconnect", @"retry_times", @"switch_to_wifi", @"on_sleep",
+static NSMutableDictionary *SRPWaterWallProviderOptions(NSDictionary *server, BOOL primary) {
+    NSArray *keys = @[@"ww_chain_ref", @"ww_probe_ip", @"ww_dns_probe_ip", @"ww_fake_dns", @"ww_test_id",
+                      @"log_level", @"auto_reconnect", @"retry_times", @"switch_to_wifi", @"on_sleep",
                       @"desc", @"ww_auto_switch"];
+    if ([server[@"ww_chain_ref"] length] == 0) {
+        // The current graph carries its own settings and credentials in the Keychain.
+        keys = [keys arrayByAddingObjectsFromArray:@[@"ww_config", @"address", @"port", @"username", @"sni",
+                  @"allowInsecure", @"ww_secret_ref", @"ww_outer_secret_ref", @"wg_conf", @"wg_private_key",
+                  @"wg_peer_public_key", @"wg_address", @"wg_keepalive", @"tls_frag", @"tls_frag_first",
+                  @"tls_frag_following", @"ww_smart_routing", @"ww_geoip_db_path"]];
+        if (primary) keys = [keys arrayByAddingObjectsFromArray:@[@"password", @"ww_outer_secret"]];
+    }
     NSMutableDictionary *configuration = [NSMutableDictionary new];
     for (NSString *key in keys) {
         if (server[key] != nil) configuration[key] = server[key];
     }
+    return configuration;
+}
+
+-(NSDictionary *)waterWallConfigurationForServer:(NSDictionary *)server {
+    NSMutableDictionary *configuration = SRPWaterWallProviderOptions(server, YES);
     NSMutableArray<NSDictionary *> *fallbacks = [NSMutableArray new];
     for (NSDictionary *fallback in server[@"ww_fallbacks"]) {
-        NSMutableDictionary *options = [NSMutableDictionary new];
-        for (NSString *key in keys) {
-            // The other profiles reach the tunnel with their Keychain references only.
-            if ([key isEqualToString:@"password"] || [key isEqualToString:@"ww_outer_secret"]) continue;
-            if (fallback[key] != nil) options[key] = fallback[key];
-        }
-        [fallbacks addObject:options];
+        [fallbacks addObject:SRPWaterWallProviderOptions(fallback, NO)];
     }
     if (fallbacks.count > 0) configuration[@"ww_fallbacks"] = fallbacks;
     NSDictionary *providerConfiguration = @{@"type": @(0),
@@ -701,7 +721,9 @@ static NSString *SRPAuthorityHost(NSString *host) {
         return nil;
     }
     
-    [uri appendFormat:@"%@", [PDVPNManager tunnelURIUserWithUsername:server[@"username"] password:server[@"password"]]];
+    NSString *passwordKey = [server[@"password"] length] > 0 ? server[@"password_key"] : nil;
+    [uri appendString:[PDVPNManager tunnelURIUserWithUsername:server[@"username"]
+                                                   password:passwordKey.length > 0 ? @"" : server[@"password"]]];
     // Aether has no server address: keep the URI parseable regardless
     NSString *host = [server[@"address"] length] > 0 ? server[@"address"] : @"127.0.0.1";
     [uri appendFormat:@"@%@:%@?t=1", SRPAuthorityHost(host), server[@"port"]];
@@ -901,7 +923,8 @@ static NSString *SRPAuthorityHost(NSString *host) {
     if ([server[@"type"] isEqualToString:@"aether"] && [server[@"ae_scan"] length] > 0) {
         [uri appendFormat:@"&ae_scan=%@", server[@"ae_scan"]];
     }
-    if ([server[@"type"] isEqualToString:@"aether"] && [server[@"ae_license"] length] > 0) {
+    NSString *licenseKey = [server[@"type"] isEqualToString:@"aether"] ? server[@"ae_license_ref"] : nil;
+    if (licenseKey.length == 0 && [server[@"type"] isEqualToString:@"aether"] && [server[@"ae_license"] length] > 0) {
         [uri appendFormat:@"&ae_license=%@", [server[@"ae_license"] stringByAddingPercentEncodingWithAllowedCharacters:querySafe]];
     }
     if ([server[@"type"] isEqualToString:@"aether"] && [server[@"ae_tor"] length] > 0 && ![server[@"ae_tor"] isEqualToString:@"off"]) {
@@ -910,8 +933,11 @@ static NSString *SRPAuthorityHost(NSString *host) {
     if (([server[@"type"] isEqualToString:@"wireguard"] || [server[@"type"] isEqualToString:@"amnezia"]) && [server[@"wg_conf"] length] > 0) {
         [uri appendFormat:@"&wg_conf=%@", [server[@"wg_conf"] stringByAddingPercentEncodingWithAllowedCharacters:querySafe]];
     }
-    return @{@"type": @0, @"uri": [uri copy], @"node_id": server[@"node_id"] ?: @"",
-             @"global": @(self.isGlobalMode), @"udp_socks": @(self.udpSocks)};
+    NSMutableDictionary *options = [@{@"type": @0, @"uri": [uri copy], @"node_id": server[@"node_id"] ?: @"",
+                                     @"global": @(self.isGlobalMode), @"udp_socks": @(self.udpSocks)} mutableCopy];
+    if (passwordKey.length > 0) options[@"password_key"] = passwordKey;
+    if (licenseKey.length > 0) options[@"ae_license_ref"] = licenseKey;
+    return [options copy];
 }
 
 -(void)setIsGlobalMode:(BOOL)isGlobalMode {

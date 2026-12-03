@@ -247,7 +247,7 @@ private fun ProfileRow(profile: Profile, status: VpnState.Status, open: OpenSwip
         onPing = { AppModel.pingProfile(profile) { ui.showToast(it, 2500) } },
         onDelete = {
             if (status != VpnState.Status.Disconnected) ui.showToast("Disconnect the VPN before deleting this profile")
-            else AppModel.delete(profile)
+            else if (!AppModel.delete(profile)) ui.showAlert("Delete Failed", "The profile could not be deleted. Please try again.")
         },
         onTap = { AppModel.selectedId = profile.nodeId },
     ) {

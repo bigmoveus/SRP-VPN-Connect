@@ -1551,7 +1551,7 @@ static id SRPWWParsedProfile(NSString *text, NSString **problem) {
     // A number no double can hold (-1e999 is read as an infinity) could not be written back
     if (document != nil && ![NSJSONSerialization isValidJSONObject:document]) document = nil;
     if ([document isKindOfClass:NSDictionary.class]) document = SRPWWDocumentWithHintForLocalProxy(document);
-    if (problem == nil) problem = document == nil ? @"The file is not valid JSON." : [self validationErrorForDocument:document];
+    if (problem == nil) problem = document == nil ? @"The file is not valid JSON." : [self validationErrorForProfileDocument:document];
     if (problem != nil) {
         if (error) *error = problem;
         return nil;
@@ -1666,6 +1666,17 @@ static id SRPWWParsedProfile(NSString *text, NSString **problem) {
         });
     }
     return problem;
+}
+
++ (NSString *)validationErrorForProfileDocument:(NSDictionary *)document {
+    NSString *problem = [self validationErrorForDocument:document];
+    if (problem != nil) return problem;
+    NSSet<NSString *> *included = self.includedNodeTypes;
+    for (NSDictionary *node in document[@"nodes"]) {
+        if (SRPWWIsHint(node[@"type"]) || [included containsObject:node[@"type"]]) continue;
+        return [NSString stringWithFormat:@"Node \"%@\" is a %@ node, which the app's WaterWall does not include.", node[@"name"], node[@"type"]];
+    }
+    return nil;
 }
 
 + (NSString *)JSONWithDocument:(NSDictionary *)document {
@@ -1879,16 +1890,11 @@ static BOOL SRPWWRouterUsesGeoIP(NSDictionary *node) {
                                    addresses:(NSDictionary<NSString *, NSString *> *)addresses
                                        error:(NSString **)error {
     document = [self currentDocumentForDocument:document];
-    NSString *problem = [self validationErrorForDocument:document];
+    NSString *problem = [self validationErrorForProfileDocument:document];
     NSDictionary *hint = [self hintOfDocument:document];
     BOOL packets = [hint[@"type"] isEqual:SRPWaterWallHintPacket];
     if (problem == nil && packets && ![input isEqualToString:SRPWaterWallInputTUN]) {
         problem = @"This profile starts with HintPacketIN, which takes IP packets, but the local SOCKS5 and HTTP proxies supply connections. Choose System VPN (TUN) in Settings → WaterWall Input to use it.";
-    }
-    for (NSDictionary *node in problem == nil ? SRPWWNodes(document) : @[]) {
-        if (node == hint || [[self includedNodeTypes] containsObject:node[@"type"]]) continue;
-        problem = [NSString stringWithFormat:@"Node \"%@\" is a %@ node, which the app's WaterWall does not include.", node[@"name"], node[@"type"]];
-        break;
     }
     if (problem == nil && [self documentUsesGeoIP:document] && geoIPDatabasePath.length == 0) {
         problem = @"The profile routes by country, but the GeoIP database is not available.";
@@ -1990,7 +1996,7 @@ static BOOL SRPWWRouterUsesGeoIP(NSDictionary *node) {
         }
     }
     NSDictionary *document = @{@"name": built[@"name"] ?: @"WaterWall", @"nodes": result};
-    return [self validationErrorForDocument:document] == nil ? document : nil;
+    return [self validationErrorForProfileDocument:document] == nil ? document : nil;
 }
 
 @end

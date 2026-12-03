@@ -91,6 +91,8 @@ typedef struct SRPWaterWallLinkTotals {
 @property (nonatomic) NSInteger retryTimes;
 @property (nonatomic) BOOL switchToWifi;
 @property (nonatomic) NSInteger onSleep;
+// Called on the client worker when an established data plane is taken down for recovery or sleep.
+@property (nonatomic, copy, nullable) dispatch_block_t reconnectingCallback;
 
 // The counters of the process's connections to the server; reading restarts the two maxima.
 + (SRPWaterWallLinkTotals)currentLinkTotals;
@@ -106,6 +108,7 @@ typedef struct SRPWaterWallLinkTotals {
 - (void)close;
 - (void)closeAndWait;
 - (void)pauseForSleep;
+- (void)pauseForSleepWithCompletion:(nullable dispatch_block_t)completion;
 - (void)wakeFromSleep;
 
 @end
