@@ -29,7 +29,9 @@ __pycache__/
 .kotlin/
 .cxx/
 .idea/
+/.vscode/settings.json
 local.properties
 *.jks
 *.keystore
 keystore.properties
+/waterwall-docs/
