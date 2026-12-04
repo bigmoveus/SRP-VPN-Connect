@@ -550,7 +550,7 @@ static uint64_t SRPFootprintBytes(void);
         NSString *message = @"No .ovpn profile is stored in this VPN profile. Import one in the profile editor.";
         NSUserDefaults *shared = [[NSUserDefaults alloc] initWithSuiteName:@"group.tr.com.srp.vpn"];
         [shared setObject:@{@"message": message, @"date": NSDate.date} forKey:@"SRPLastError"];
-        SRPBeginConnectionLog(SRPConnectionLogURL());
+        SRPContinueConnectionLog(SRPConnectionLogURL());  // SRPTunnelLogOpen already started this session's log
         SSLogE(@"OpenVPN: %@", message);
         SRPEndConnectionLog();
         completionHandler([NSError errorWithDomain:@"SRPVPN" code:-3 userInfo:@{NSLocalizedDescriptionKey: message}]);

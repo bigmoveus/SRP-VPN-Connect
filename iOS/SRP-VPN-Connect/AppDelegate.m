@@ -3,7 +3,7 @@
 #import <SRPCore/SRPGeoIPDatabase.h>
 #import <IQKeyboardManager.h>
 #import <SRPParser/SRPParser.h>
-#import "SSLog.h"
+#import "../Core/SRPCore/SSLog.h"
 #import "userNodeData.h"
 
 @interface AppDelegate ()
@@ -51,7 +51,8 @@
 }
 
 - (void)vpnPreparationDidFail:(NSNotification *)notification {
-    if (SRPBeginConnectionLog(SRPConnectionLogURL())) {
+    // Appended: the log may still hold the running or the previous session
+    if (SRPContinueConnectionLog(SRPConnectionLogURL())) {
         SSLogE(@"VPN preparation failed: %@", notification.userInfo[@"message"]);
         SRPEndConnectionLog();
     }

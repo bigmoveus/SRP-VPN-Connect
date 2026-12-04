@@ -60,8 +60,8 @@ object NodeChain {
     }
 
     /**
-     * The nodes a node names in its settings: a Router's targets, the two paths of a HalfDuplexClient and the DNS chain of
-     * dns-behaviour. [rename] gets each name with the setting that holds it; the node comes back with the names it returned.
+     * The nodes a node names in its settings: a Router's targets, the two paths of a HalfDuplexClient, a DomainResolver's
+     * dns-next and the DNS chain of dns-behaviour. [rename] gets each name with the setting that holds it; the node comes back with the names it returned.
      */
     private fun withReferences(node: Node, rename: (name: String, setting: String) -> Any?): Node {
         val settings = node["settings"] as? Map<*, *> ?: return node
@@ -74,6 +74,8 @@ object NodeChain {
         if (node["type"] == "HalfDuplexClient") for (path in listOf("upload", "download")) changed = renamed(changed, path, path)
         val rules = settings["rules"]
         if (node["type"] == "Router" && rules is List<*>) changed["rules"] = rules.map { if (it is Map<*, *>) renamed(it, "target", "rules target") else it }
+        // A standalone DomainResolver names its DNS chain in its own settings
+        if (node["type"] == "DomainResolver") changed = renamed(changed, "dns-next", "dns-next")
         (settings["dns-behaviour"] as? Map<*, *>)?.let { changed["dns-behaviour"] = renamed(it, "dns-next", "dns-next") }
         return if (changed == settings) node else LinkedHashMap(node).apply { put("settings", changed) }
     }

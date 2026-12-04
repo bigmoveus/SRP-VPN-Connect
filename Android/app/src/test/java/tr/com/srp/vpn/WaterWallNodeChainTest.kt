@@ -428,6 +428,27 @@ class WaterWallNodeChainTest {
         assertEquals(5, nodesOf(imported(hint, listener, socks).first!!).size)
     }
 
+    // A standalone DomainResolver names its DNS chain in its own settings: a rename follows it, a delete is refused (as on iPhone)
+    @Test
+    fun standaloneResolverTracksItsDnsBranch() {
+        val connector = mapOf("address" to "dest_context->address", "port" to "dest_context->port")
+        val dns = mapOf("name" to "dns", "type" to "TcpUdpConnector", "settings" to connector)
+        val document = documentWith(
+            mapOf("name" to "input", "type" to "HintConnectionIN", "settings" to emptyMap<String, Any?>(), "next" to "resolve"),
+            mapOf("name" to "resolve", "type" to "DomainResolver", "next" to "app",
+                "settings" to mapOf("mode" to "chain", "servers" to listOf("192.0.2.53"), "dns-next" to "dns")),
+            mapOf("name" to "app", "type" to "TcpUdpConnector", "settings" to connector),
+            dns)
+        assertNull(NodeChain.validationError(document))
+        val edited = NodeChain.replacingNode(document, "dns", dns + ("name" to "dns-out"))
+        val resolver = nodesOf(edited).first { it["name"] == "resolve" }
+        assertEquals("dns-out", (resolver["settings"] as Map<*, *>)["dns-next"])
+        assertEquals("app", resolver["next"])
+        assertNull(NodeChain.validationError(edited))
+        assertEquals("Node \"resolve\" names \"dns-out\" as its dns-next, but no node has that name.",
+            NodeChain.validationError(NodeChain.deletingNode(edited, "dns-out")))
+    }
+
     // The names a node holds in its settings are links too: a missing one blocks the file, a rename follows, a delete is refused
     @Test
     fun settingsThatNameANodeAreKeptWhole() {

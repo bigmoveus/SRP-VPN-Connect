@@ -170,7 +170,7 @@
         edited.password = @"changed password";
         NodeModel *unavailable = [CheckConnectData getModalForDic:@{@"type": @"waterwall", @"ww_preset": @"vless-tls",
             @"ww_secret_ref": NSUUID.UUID.UUIDString}];
-        XCTAssertFalse([[userNodeData shareInstance] saveProfiles:@[edited, unavailable]]);
+        XCTAssertFalse(([[userNodeData shareInstance] saveProfiles:@[edited, unavailable]]));
         XCTAssertEqualObjects([defaults arrayForKey:@"nodeArray"], (@[opaque, old]));
         XCTAssertEqualObjects([SRPKeychain passwordForKey:oldKey], @"old password");
         XCTAssertEqualObjects(edited.passwordKey, oldKey);

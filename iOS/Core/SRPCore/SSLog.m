@@ -107,12 +107,12 @@ NSString *SRPReadConnectionLog(NSURL *url, NSError **error) {
            [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
 }
 
-BOOL SRPBeginConnectionLog(NSURL *url) {
+static BOOL SRPOpenConnectionLog(NSURL *url, BOOL startOver) {
     pthread_mutex_lock(&writerLock);
     if (writerFD >= 0) close(writerFD);
     writerFD = SRPOpenLocked(url, O_RDWR | O_APPEND | O_CREAT, LOCK_EX, NULL);
     if (writerFD >= 0) {
-        if (ftruncate(writerFD, 0) != 0) {
+        if (startOver && ftruncate(writerFD, 0) != 0) {
             close(writerFD);
             writerFD = -1;
         } else {
@@ -122,6 +122,21 @@ BOOL SRPBeginConnectionLog(NSURL *url) {
     BOOL opened = writerFD >= 0;
     pthread_mutex_unlock(&writerLock);
     return opened;
+}
+
+BOOL SRPBeginConnectionLog(NSURL *url) {
+    return SRPOpenConnectionLog(url, YES);
+}
+
+BOOL SRPContinueConnectionLog(NSURL *url) {
+    return SRPOpenConnectionLog(url, NO);
+}
+
+BOOL SRPConnectionLogIsOpen(void) {
+    pthread_mutex_lock(&writerLock);
+    BOOL open = writerFD >= 0;
+    pthread_mutex_unlock(&writerLock);
+    return open;
 }
 
 void SRPEndConnectionLog(void) {

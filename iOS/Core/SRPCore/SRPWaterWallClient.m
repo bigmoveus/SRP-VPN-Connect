@@ -55,7 +55,7 @@
     uint64_t _lastReceivedBytes;
     BOOL _runtimeReady;
     BOOL _settingsInFlight;
-    NSSet<NSString *> *_logSecrets; // immutable while this native runtime is running
+    NSArray<NSString *> *_logSecrets; // longest first; immutable while this native runtime is running
     NSString *_startupProblem;   // WaterWall's first fatal line since the runtime started; guarded by @synchronized (self)
 }
 @property (nonatomic) NSTimeInterval lastOutputAt;
@@ -428,26 +428,50 @@ static NSString *SRPWWNativeLogPath(void) {
             URLByAppendingPathComponent:@"ww-native-current.log"].path;
 }
 
-// Native validation can quote a setting. Remove configured credential values even when the
-// native message does not label them, including values nested in users or custom headers.
+// Native validation can quote a setting. Hide configured credential values even when the native message
+// does not label them, including values nested in users or in authorization headers. The line itself stays,
+// with each such value replaced by its length, so a fatal reason remains readable.
+static BOOL SRPWWLogKeyIsSensitive(NSString *key) {
+    NSString *field = key.lowercaseString;
+    if ([field isEqual:@"id"] || [field isEqual:@"salt"] || [field isEqual:@"path"]) return YES;
+    for (NSString *part in @[@"key", @"uuid", @"pass", @"secret", @"token", @"psk", @"auth", @"cookie", @"user"]) {
+        if ([field containsString:part]) return YES;
+    }
+    return NO;
+}
+
+// Custom request headers can carry a token; the ordinary ones a browser sends cannot.
+static BOOL SRPWWHeaderIsPublic(NSString *name) {
+    static NSSet<NSString *> *public;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        public = [NSSet setWithArray:@[@"host", @"upgrade", @"connection", @"user-agent", @"accept", @"accept-encoding",
+                                       @"accept-language", @"content-type", @"cache-control", @"pragma", @"origin", @"referer"]];
+    });
+    return [public containsObject:name.lowercaseString];
+}
+
 static void SRPWWCollectLogSecrets(id value, BOOL private, NSMutableSet<NSString *> *secrets) {
     if ([value isKindOfClass:NSDictionary.class]) {
         for (NSString *key in value) {
-            NSString *field = key.lowercaseString;
-            BOOL sensitive = private || [field isEqual:@"id"] || [field isEqual:@"salt"] ||
-                [field containsString:@"key"] || [field containsString:@"uuid"] || [field containsString:@"pass"] ||
-                [field containsString:@"secret"] || [field containsString:@"token"] || [field containsString:@"auth"] ||
-                [field containsString:@"header"] || [field containsString:@"user"] || [field containsString:@"cookie"];
-            SRPWWCollectLogSecrets(value[key], sensitive, secrets);
+            id item = value[key];
+            if ([key.lowercaseString containsString:@"header"] && [item isKindOfClass:NSDictionary.class]) {
+                for (NSString *name in item) {
+                    SRPWWCollectLogSecrets(item[name], private || !SRPWWHeaderIsPublic(name), secrets);
+                }
+                continue;
+            }
+            SRPWWCollectLogSecrets(item, private || SRPWWLogKeyIsSensitive(key), secrets);
         }
     } else if ([value isKindOfClass:NSArray.class]) {
         for (id item in value) SRPWWCollectLogSecrets(item, private, secrets);
-    } else if (private && [value isKindOfClass:NSString.class] && [value length] > 0) {
+    } else if (private && [value isKindOfClass:NSString.class] && [value length] >= 4) {
+        // Shorter values cannot be told apart from ordinary words in a line (a path such as "/ws" among them).
         [secrets addObject:value];
     }
 }
 
-static NSString *SRPWWSafeNativeLogLine(const char *message, size_t length, NSSet<NSString *> *secrets) {
+static NSString *SRPWWSafeNativeLogLine(const char *message, size_t length, NSArray<NSString *> *secrets) {
     while (length && (message[length - 1] == '\n' || message[length - 1] == '\r')) --length;
     if (!length || length > 64 * 1024) return nil;
     NSString *line = [[NSString alloc] initWithBytes:message length:length encoding:NSUTF8StringEncoding];
@@ -456,8 +480,11 @@ static NSString *SRPWWSafeNativeLogLine(const char *message, size_t length, NSSe
     for (NSString *prefix in @[@"LoggerTunnel[", @"Authorization:", @"Cookie:", @"-----BEGIN "]) {
         if ([line rangeOfString:prefix options:NSCaseInsensitiveSearch].location != NSNotFound) return nil;
     }
-    for (NSString *secret in secrets) {
-        if ([line containsString:secret]) return @"[private diagnostic omitted]";
+    for (NSString *secret in secrets) {  // longest first, so a value inside a longer one is not left half shown
+        if ([line containsString:secret]) {
+            line = [line stringByReplacingOccurrencesOfString:secret
+                                                   withString:[NSString stringWithFormat:@"<%lu characters>", (unsigned long)secret.length]];
+        }
     }
     return line;
 }
@@ -476,7 +503,8 @@ static void SRPWWLog(void *context, int level, const char *message, size_t lengt
             }
         }
         if (!line) return;
-        SSLogMessage(@"[WaterWall native] %@", line);
+        // Native lines go only to this session's log, never to the system log
+        if (SRPConnectionLogIsOpen()) SSLogMessage(@"[WaterWall native] %@", line);
         if (!client.liveDiagnostics) return;
         if (level < 4 && client.logLevel < SSLogLevelDebug &&
             ![line containsString:@"VmessClient:"] && ![line containsString:@"TcpConnector: received close"] &&
@@ -982,7 +1010,8 @@ static void SRPWWFailure(void *context, int code, const char *message) {
     BOOL wasUp = _up;
     _up = NO;
     _runtimeReady = NO;
-    if (wasUp && !_closed && _reconnectingCallback) _reconnectingCallback();
+    // A pause for sleep is not a reconnect: the app should not show Connecting while the phone sleeps
+    if (wasUp && !_closed && !_sleepPaused && _reconnectingCallback) _reconnectingCallback();
     [self stopProbe];
     if (_startupTimer) {
         dispatch_source_cancel(_startupTimer);
@@ -1021,7 +1050,9 @@ static void SRPWWFailure(void *context, int code, const char *message) {
     NSMutableSet *secrets = [NSMutableSet new];
     NSData *graph = [_nodesJSON dataUsingEncoding:NSUTF8StringEncoding];
     SRPWWCollectLogSecrets([NSJSONSerialization JSONObjectWithData:graph options:0 error:NULL], NO, secrets);
-    _logSecrets = [secrets copy];
+    _logSecrets = [secrets.allObjects sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return a.length == b.length ? NSOrderedSame : (a.length > b.length ? NSOrderedAscending : NSOrderedDescending);
+    }];
     _bridge = SRPWaterWallBridgeStart(&config, &callbacks);
     if (_bridge == NULL) {
         [self failWithReason:@"WaterWall could not start (invalid configuration or another session is active)"];

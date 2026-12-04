@@ -33,7 +33,11 @@ FOUNDATION_EXPORT NSString *_Nullable SRPReadConnectionLog(NSURL *url, NSError *
 FOUNDATION_EXPORT void SRPCapConnectionLog(NSURL *url);
 /// A WaterWall session writes directly to the shared log, independently of console redirection.
 FOUNDATION_EXPORT BOOL SRPBeginConnectionLog(NSURL *url);
+/// Opens the shared log for one more message without starting it over (a failure before any session started).
+FOUNDATION_EXPORT BOOL SRPContinueConnectionLog(NSURL *url);
 FOUNDATION_EXPORT void SRPEndConnectionLog(void);
+/// YES while this process has the shared log open for writing.
+FOUNDATION_EXPORT BOOL SRPConnectionLogIsOpen(void);
 FOUNDATION_EXPORT void SSLogMessage(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 
 /// Error — always printed

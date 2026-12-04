@@ -13,7 +13,9 @@ typedef void(^YDUploadProgress)(int64_t uploadSpeed, BOOL isDone);
 
 
 /// Returns YES when this request is still current and the caller accepted it.
-typedef BOOL(^YDUnsafeAuthResponse)(BOOL go);
+/// go: connect despite the certificate. remember: the profile now trusts this server, so the installed
+/// configuration keeps the exception too (a start from Settings or on demand); otherwise it is for this launch only.
+typedef BOOL(^YDUnsafeAuthResponse)(BOOL go, BOOL remember);
 
 typedef void(^YDUnsafeAuthRequest)(YDUnsafeAuthResponse response);
 

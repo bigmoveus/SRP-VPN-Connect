@@ -189,7 +189,7 @@ static UILabel *SRPLatencyLabel(UIView *view, NSString *text) {
 + (NSSet<NSString *> *)credentialReferencesInProviderConfiguration:(NSDictionary *)configuration;
 - (NSDictionary *)configurationForServer:(NSDictionary *)server;
 - (NSUInteger)beginConnectionForNode:(NSString *)nodeID;
-- (BOOL)queueConnectionWithOneTimeTrustForServer:(NSDictionary *)server generation:(NSUInteger)generation;
+- (BOOL)queueConnectionWithTrustForServer:(NSDictionary *)server remember:(BOOL)remember generation:(NSUInteger)generation;
 - (void)loadVPNManager:(YDProviderManagerCompletion)completion;
 - (void)createVPNConfiguration:(YDProviderManagerCompletion)completion;
 - (void)handlePreferences:(NSArray *)managers completion:(YDProviderManagerCompletion)completion;
@@ -372,7 +372,7 @@ static NSString *SRPWWImportProblem(NSArray *nodes) {
     NSDictionary *profile = @{@"type": @"sstp", @"node_id": @"tls", @"address": @"vpn.example", @"port": @"443",
                               @"username": @"", @"password": @"", @"allowInsecure": @NO};
     NSUInteger generation = [manager beginConnectionForNode:profile[@"node_id"]];
-    XCTAssertTrue([manager queueConnectionWithOneTimeTrustForServer:profile generation:generation]);
+    XCTAssertTrue([manager queueConnectionWithTrustForServer:profile remember:NO generation:generation]);
     store.saved(nil);
     store.reloaded(nil);
 
@@ -380,6 +380,21 @@ static NSString *SRPWWImportProblem(NSArray *nodes) {
     NSString *launchURI = store.starts.firstObject[@"uri"];
     XCTAssertTrue([savedURI containsString:@"&allowInsecure=0"]);
     XCTAssertTrue([launchURI containsString:@"&allowInsecure=1"]);
+}
+
+// Save and Continue: the profile now trusts the server, so a start from Settings or on demand must too
+- (void)testSavedTLSApprovalReachesTheInstalledConfiguration {
+    SRPTestVPNManager *manager = [SRPTestVPNManager new];
+    SRPTestVPNPreferences *store = manager.preferences;
+    NSDictionary *profile = @{@"type": @"sstp", @"node_id": @"tls", @"address": @"vpn.example", @"port": @"443",
+                              @"username": @"", @"password": @"", @"allowInsecure": @NO};
+    NSUInteger generation = [manager beginConnectionForNode:profile[@"node_id"]];
+    XCTAssertTrue([manager queueConnectionWithTrustForServer:profile remember:YES generation:generation]);
+    store.saved(nil);
+    store.reloaded(nil);
+
+    XCTAssertTrue([store.protocolConfiguration.providerConfiguration[@"configuration"][@"uri"] containsString:@"&allowInsecure=1"]);
+    XCTAssertTrue([store.starts.firstObject[@"uri"] containsString:@"&allowInsecure=1"]);
 }
 
 - (void)testTunnelConfigurationKeepsOnlyReferencesForSavedCredentials {
@@ -463,7 +478,7 @@ static NSString *SRPWWImportProblem(NSArray *nodes) {
         XCTAssertTrue([uri containsString:@"&profile_ref=test-id"]);
         XCTAssertFalse([uri containsString:@"sensitive-inline-test-config"]);
         NSString *authority = [host containsString:@":"] ? @"[2001:db8::7]" : host;
-        XCTAssertTrue([uri containsString:[NSString stringWithFormat:@"@%@:8443?", authority]]);
+        XCTAssertTrue(([uri containsString:[NSString stringWithFormat:@"@%@:8443?", authority]]));
         XCTAssertEqualObjects([NSURL URLWithString:uri].port, @8443);
     }
 }
@@ -2956,7 +2971,7 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
         // The app asks before trusting an unverified certificate; a test can answer as the user would.
         BOOL accept = [NSProcessInfo.processInfo.environment[@"SRP_ACCEPT_UNTRUSTED"] boolValue];
         NSLog(@"Live connection: untrusted certificate prompt %@", accept ? @"accepted" : @"declined");
-        if (response) response(accept);
+        if (response) response(accept, NO);
     }]) {
         if (error) *error = @"The app rejected the generated profile.";
         return NO;
@@ -4009,12 +4024,15 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
 - (void)testNativeFatalCannotExposeConfiguredCredentials {
     SRPWaterWallClient *client = [SRPWaterWallClient new];
     client.coreJSON = @"{}";
-    client.nodesJSON = @"{\"nodes\":[{\"settings\":{\"headers\":{\"Custom\":\"private-test-marker\"}}}]}";
+    client.nodesJSON = @"{\"nodes\":[{\"settings\":{\"headers\":{\"Custom\":\"private-test-marker\",\"Upgrade\":\"websocket\"},"
+                        "\"uuid\":\"0000-private-uuid\",\"user\":\"ab\"}}]}";
     [client startRuntimeLocked];
     @try {
-        const char *fatal = "2026-11-20 09:25:40.146 FATAL invalid setting: private-test-marker";
+        // The value is hidden, the reason stays readable, and ordinary words stay as they are
+        const char *fatal = "2026-11-20 09:25:40.146 FATAL invalid setting: private-test-marker for 0000-private-uuid over websocket by ab";
         SRPTestWWCallbacks.log(SRPTestWWCallbacks.context, 5, fatal, strlen(fatal));
-        XCTAssertEqualObjects([client valueForKey:@"startupProblem"], @"[private diagnostic omitted]");
+        XCTAssertEqualObjects([client valueForKey:@"startupProblem"],
+                              @"invalid setting: <19 characters> for <17 characters> over websocket by ab");
     } @finally {
         [client closeAndWait];
     }
@@ -7114,9 +7132,11 @@ static uint16_t SRPTestLoopbackPort(int *descriptor, BOOL listening) {
     @try {
         [defaults removeObjectForKey:@"nodeArray"];
         shared.selectNode = second;
-        [home saveTrustForProfile:first response:^BOOL(BOOL go) { return NO; }];
+        [home saveTrustForProfile:first response:^BOOL(BOOL go, BOOL remember) { return NO; }];
         XCTAssertFalse(first.TLS);
-        [home saveTrustForProfile:first response:^BOOL(BOOL go) { return go; }];
+        __block BOOL remembered = NO;
+        [home saveTrustForProfile:first response:^BOOL(BOOL go, BOOL remember) { remembered = remember; return go; }];
+        XCTAssertTrue(remembered, @"Save and Continue installs the exception with the profile");
         XCTAssertTrue(first.TLS);
         XCTAssertFalse(second.TLS);
         NSArray *saved = [defaults arrayForKey:@"nodeArray"];

@@ -528,11 +528,13 @@ static NSString *SRPAuthorityHost(NSString *host) {
     return [self queueConfiguration:options launchOptions:nil generation:generation];
 }
 
-- (BOOL)queueConnectionWithOneTimeTrustForServer:(NSDictionary *)server generation:(NSUInteger)generation {
+- (BOOL)queueConnectionWithTrustForServer:(NSDictionary *)server remember:(BOOL)remember generation:(NSUInteger)generation {
     NSMutableDictionary *approved = [server mutableCopy];
     approved[@"allowInsecure"] = @YES;
-    return [self queueConfiguration:[self configurationForServer:server]
-                      launchOptions:[self configurationForServer:approved]
+    NSDictionary *trusted = [self configurationForServer:approved];
+    // A one-time approval reaches only this launch; a saved one is part of the installed configuration
+    return [self queueConfiguration:remember ? trusted : [self configurationForServer:server]
+                      launchOptions:trusted
                         generation:generation];
 }
 
@@ -605,19 +607,19 @@ static NSString *SRPAuthorityHost(NSString *host) {
             if (self->_certSession == session) self->_certSession = nil;
             if (error && self->_certChecked && !self->_certTrusted && self->_lastTLSIssue) {
                 __block BOOL answered = NO;
-                BOOL (^decision)(BOOL) = ^BOOL(BOOL go) {
+                BOOL (^decision)(BOOL, BOOL) = ^BOOL(BOOL go, BOOL remember) {
                     if (answered || generation != self->_connectionGeneration) return NO;
                     answered = YES;
                     if (!go) {
                         [self finishPreparationWithError:nil generation:generation];
                         return NO;
                     }
-                    return [self queueConnectionWithOneTimeTrustForServer:server generation:generation];
+                    return [self queueConnectionWithTrustForServer:server remember:remember generation:generation];
                 };
-                auth(^BOOL(BOOL go) {
-                    if (NSThread.isMainThread) return decision(go);
+                auth(^BOOL(BOOL go, BOOL remember) {
+                    if (NSThread.isMainThread) return decision(go, remember);
                     __block BOOL accepted;
-                    dispatch_sync(dispatch_get_main_queue(), ^{ accepted = decision(go); });
+                    dispatch_sync(dispatch_get_main_queue(), ^{ accepted = decision(go, remember); });
                     return accepted;
                 });
             } else {

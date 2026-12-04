@@ -182,6 +182,11 @@
         if (![date isKindOfClass:NSDate.class] || ![message isKindOfClass:NSString.class] || !message.length) {
             return;
         }
+        // A failure while the app was away is shown when it returns; one from long ago (overnight) is no longer news
+        if (-[date timeIntervalSinceNow] > 10 * 60) {
+            [shared removeObjectForKey:@"SRPLastError"];
+            return;
+        }
         UIViewController *presenter = self;
         while (presenter.presentedViewController) presenter = presenter.presentedViewController;
         if (presenter.isBeingDismissed) {
@@ -446,7 +451,7 @@ static NSString *const kSRPSavedLatencyKey = @"SRPProfileLatency";
         [alert addAction:[UIAlertAction actionWithTitle:@"Continue"
                                                   style:UIAlertActionStyleDestructive
                                                 handler:^(UIAlertAction * _Nonnull action) {
-            response(YES);
+            response(YES, NO);
         }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"Save and Continue"
                                                   style:UIAlertActionStyleDestructive
@@ -456,7 +461,7 @@ static NSString *const kSRPSavedLatencyKey = @"SRPProfileLatency";
         [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
                                                   style:UIAlertActionStyleCancel
                                                 handler:^(UIAlertAction * _Nonnull action) {
-            response(NO);
+            response(NO, NO);
         }]];
         [weakSelf presentViewController:alert animated:YES completion:nil];
     }];
@@ -464,15 +469,21 @@ static NSString *const kSRPSavedLatencyKey = @"SRPProfileLatency";
 
 -(void)saveTrustForProfile:(NodeModel *)profile response:(YDUnsafeAuthResponse)response {
     if (![self.nodaArray containsObject:profile]) {
-        response(NO);
+        response(NO, NO);
         return;
     }
-    if (!response(YES)) return;
+    // Saved first, so the installed configuration carries the exception only when the profile does
     profile.TLS = YES;
-    if (![[userNodeData shareInstance] saveProfiles:self.nodaArray]) {
-        profile.TLS = NO;
-        [self.view makeToast:@"Continuing once. The trust setting could not be saved." duration:3 position:CSToastPositionCenter];
+    BOOL saved = [[userNodeData shareInstance] saveProfiles:self.nodaArray];
+    if (!saved) profile.TLS = NO;
+    if (!response(YES, saved)) {
+        if (saved) {
+            profile.TLS = NO;
+            [[userNodeData shareInstance] saveProfiles:self.nodaArray];
+        }
+        return;
     }
+    if (!saved) [self.view makeToast:@"Continuing once. The trust setting could not be saved." duration:3 position:CSToastPositionCenter];
 }
 
 -(void)showCreateView {
