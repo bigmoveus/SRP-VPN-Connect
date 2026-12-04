@@ -4,6 +4,9 @@ All notable changes to SRP VPN Connect are recorded here. Every commit adds its 
 
 ## Unreleased
 
+### Fixed
+- The iOS test bundle builds in Release again, so the Release connection-log test can run: the connection log viewer's test finds `SRPLogViewController` by name, because a Release test bundle cannot link the app's classes.
+
 ## 1.2.0 (52) - 2026-12-04
 
 ### Added

@@ -4013,7 +4013,8 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
 }
 
 - (NSString *)displayedConnectionLog {
-    SRPLogViewController *viewer = [SRPLogViewController new];
+    // By name: a Release test bundle cannot link the app's classes directly
+    UIViewController *viewer = [NSClassFromString(@"SRPLogViewController") new];
     for (UIView *view in viewer.view.subviews) {
         if ([view isKindOfClass:UITextView.class]) return ((UITextView *)view).text;
     }
