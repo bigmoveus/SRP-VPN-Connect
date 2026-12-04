@@ -117,6 +117,7 @@ add_library(SRPWaterWallBridge STATIC
     native/SRPWaterWallBridge.c
     native/hosted_runtime.c
     upstream/core/core_settings.c
+    upstream/core/kill_switch_config.c
     upstream/core/imported_tunnels.c
     upstream/core/os_helpers.c
 )

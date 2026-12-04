@@ -1,5 +1,5 @@
 repository=https://github.com/radkesvat/WaterWall.git
-tag=v1.6.0
-tag_object=371c6c51b1228815eac2e0da1dc9dd15abf8ba4f
-commit=f4a5b3b1a4949d520ad5cd0c60afff8bc921290d
+tag=v1.6.2
+tag_object=dd7c429172ac5327892a27b6e923e7b2946973a8
+commit=10a5d4a4fff88fc8e6a76ea7af0d416c75792006
 docs_repository=https://github.com/radkesvat/WaterWall-Docs.git

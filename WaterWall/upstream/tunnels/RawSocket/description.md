@@ -11,15 +11,20 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 
 This node is a layer-3 adapter rather than a connection-oriented tunnel.
 
-For Ping/Ping6 paths that rewrite addresses, place IpOverrider between RawSocket
-and the decoder and select `"opaque-flow-mode": "peer"` explicitly; `auto`
-recognizes only direct decoder neighbours. All Ping modes reuse the IPv4 header.
-Ordinary Ping and direct Ping6 add nine bytes and accept at most 1491 complete
-native bytes; `ipv6-in-ipv4` Ping6 adds 49 and accepts at most 1451. Both entry
-points reject fragments. Configure `"fragment-policy": "reassemble"` on adapters
-and budget device/bridge MTUs for the actual path. Capture the peer's network
-address with protocol 1 for Ping, 58 for direct Ping6 or 41 for IPv6-in-IPv4 Ping6. Ordinary Echo traffic may
-satisfy the layout; dedicated capture selection supplies no authentication.
+Ping reuses the IPv4 header and adds 10 bytes, leaving room for a 1,490-byte
+native packet at the 1,500-byte carrier ceiling. Use IpOverrider if the
+native and carrier addresses differ. Capture the intended peer's wire source
+address with `capture-protocols: [1]`. Unrelated ICMP can match Ping framing.
+
+Ping6 direct mode adds 9 bytes and accepts 1,491 native bytes. Ping6
+`ipv6-in-ipv4` adds 49 bytes and accepts 1,451. Capture the peer's source
+address with protocol 58 or 41 respectively for Ping6.
+
+With IpOverrider between RawSocket and either decoder, set
+`"opaque-flow-mode": "peer"` explicitly if you want peer-based worker
+placement. The `auto` mode recognizes direct decoder neighbors. Configure
+`"fragment-policy": "reassemble"` on packet adapters and budget the device
+or bridge MTU for the actual path.
 
 ### What It Does
 
@@ -40,22 +45,16 @@ satisfy the layout; dedicated capture selection supplies no authentication.
 
 Payload reaching `RawSocket` from upstream or downstream is treated as an IP packet and injected through the raw device.
 
-With PingClient/PingServer packet disguise, use these edge orders:
+Use these chain orders for PingClient and PingServer.
 
 ```text
-TunDevice -> PingClient -> IpOverrider -> RawSocket
-RawSocket -> IpOverrider -> PingServer -> TunDevice
+TunDevice -> PingClient -> RawSocket
+RawSocket -> PingServer -> TunDevice
 ```
 
-Ping6Client/Ping6Server use the same edge orders with outer IPv4 Protocol `58` in direct mode or `41` in `ipv6-in-ipv4` mode. Select `capture-protocols: [58]` or `[41]` respectively with the peer's outer source range. New-mode TunDevice MTU is at most 1451 at a 1500-byte path, before any other expansion; reassemble native/outer IPv4 fragments before Ping6. Inner IPv6 Fragment headers are rejected by Ping6.
-
-In first position, RawSocket forwards captured carrier packets upstream into
-PingServer. PingServer restores the inner packet toward TunDevice; only with
-its `send-replies: true` setting does it first send an exact type-0 Echo Reply
-back toward RawSocket. Reply generation defaults to false on both Ping nodes
-and can be enabled independently. Plain packets from TunDevice return downstream
-as fresh type-8 Echo Requests for raw injection; they are not inserted into an
-unrelated Echo Reply.
+In first position, RawSocket forwards captured carriers upstream into
+PingServer. PingServer delivers the complete native packet toward TunDevice
+and puts the return traffic in independent carriers.
 
 ## Minimal practical example
 
@@ -283,9 +282,12 @@ RawSocket -> PingServer -> TunDevice
 
 The resolved mode is fixed per device generation, including single-queue fallback
 and restart; readers do not inspect traffic or reevaluate topology per packet.
-Ping and Ping6 pass unrelated packets through, so automatic `peer` groups unrelated
-opaque traffic as well; mixed traffic may require an explicit setting. Startup
-logs requested mode, effective mode, selection reason and effective queue count.
+The IPv4 Ping decoder drops packets that fail its carrier checks. Ping6 forwards
+valid, unfragmented IPv4 packets with a protocol other than its configured
+carrier protocol. With Ping6, automatic `peer` mode groups this unrelated
+opaque traffic by address pair and protocol. For mixed traffic, select an
+explicit mode if a different distribution is needed. Startup logs the requested
+mode, effective mode, selection reason and effective queue count.
 
 #### `fragment-policy` (optional, default: `reassemble`)
 
@@ -356,8 +358,8 @@ Current implementation behavior:
 
 On Linux, nonempty protocol exclusions, whether configured directly or derived
 from `capture-protocols`, require the iptables `bpf` match (`xt_bpf`). One
-fixed-size classic BPF predicate checks the IPv4 Protocol byte in every
-NFQUEUE rule. It also handles fragments and protocol zero
+fixed-size classic BPF predicate checks the IPv4 Protocol byte in each entry
+jump and NFQUEUE rule. It also handles fragments and protocol zero
 without interpreting transport headers. Insertion, rollback and deletion use
 identical predicates. Missing matcher support fails startup and rolls back
 installed rules. An unrestricted protocol selection adds no protocol matcher.
@@ -370,10 +372,13 @@ backlogs and other TCP parameters before creating NFQUEUE resources. The core
 only Capture's sysctl tuning batch. Per-device `kernel-queue-tune`, the netlink
 operations and iptables commands needed to configure NFQUEUE remain independent.
 
-Linux capture installs
-NFQUEUE rules in `raw PREROUTING`, matching each source range and its protocol
-filters with `--dst-type LOCAL`. This captures local-unicast destinations only;
-ordinary transit traffic, broadcasts and multicast remain in the host stack.
+Linux capture installs one rule per source range in `raw PREROUTING`. Each rule
+checks the source, `--dst-type LOCAL` and the selected protocols. With one
+active receive queue, the rule sends matching packets directly to NFQUEUE.
+This applies with one worker, with `multi-queue: false`, and after a successful
+fallback to one queue. With multiple receive queues, the rule jumps to the
+device's private raw-table chain for queue selection. Ordinary transit traffic,
+broadcasts and multicast continue through the host stack.
 Active capture returns `NF_DROP` before conntrack, DNAT and the normal routing
 decision, then dispatches the captured copy. Selected input does not traverse
 later host firewall hooks. No incoming NOTRACK rules are installed.
@@ -384,12 +389,14 @@ PMTU discovery; necessary ICMP errors still need to reach the responsible stack.
 `skip-sysctl` does not disable queue-rule setup.
 
 The coordinator services prepared inactive queues with `NF_ACCEPT` during rule
-installation. Capture activates once all selected queue rules are installed.
-If multiqueue installation fails, WaterWall removes the partial rules and retries
-one receive queue. Failed single-queue installation or incomplete rollback fails
-startup. Cleanup tracks failed or outcome-unknown queue commands against the
-raw PREROUTING chain, retaining ownership for retry. Reader failure requests
-orderly shutdown, whose lifecycle owner performs rule cleanup.
+installation. Capture activates after every range's rule is in place. With
+multiple queues, WaterWall populates the private chain before publishing its
+entry jumps. Cleanup removes the jumps first, then the queue rules and the
+empty chain. After a multiqueue rule installation fails, WaterWall completes
+cleanup and drains the queues before installing direct rules. If a command
+times out, WaterWall inspects the raw table and reports unresolved ownership
+with the chain name. Reader failure
+requests orderly shutdown, whose lifecycle owner performs cleanup.
 
 On Linux, the NFQUEUE rules use `--queue-bypass`. If WaterWall is not listening
 on the queue, matching packets continue through the host firewall instead of
@@ -398,9 +405,9 @@ rules in the queued table are skipped. With early capture, accepted input can
 undergo normal conntrack processing. This is a fail-open availability policy:
 packets are not captured or transformed while no listener exists. It does not
 make queue overflow fail-open while WaterWall remains bound to the queue.
-WaterWall avoids queue numbers already referenced by either filter INPUT or
-raw PREROUTING rules. A
-failed startup closes its queues; complete rollback permits a later restart.
+WaterWall avoids queue numbers referenced in `filter INPUT` or any raw-table
+chain, including private chains left by an earlier process. A failed startup
+closes its queues. Complete rollback permits a later restart.
 Unresolved rule cleanup or an inactive queue I/O failure makes that capture-device
 object non-restartable. Closing the queues activates `--queue-bypass` for any
 NFQUEUE rule that could not be removed. Before capture activation and

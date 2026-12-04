@@ -7,6 +7,20 @@ The smoke case checks companions beside the executable, executable-directory
 precedence over CWD, and CWD-only deployment through the native loader.
 It is not a second loader implementation or a full runtime replacement.
 
+The packed smoke case uses a fake WFP backend for protected launches. It checks
+the image grant and child identity, TUN registration, automatic cleanup,
+recovery after crash residue, and serialized replacement and unlock. It observes
+each simulated policy transition during handoff. The fixture also checks
+cancellation with a queued TUN registration, early pipe closure, and the child's
+exit code after a protection failure. Delayed runtime and helper exits exercise
+the stop deadline. Recorded adapter identities exercise the final unlock and
+handoff checks. On native Windows the fixture closes a private pseudoconsole
+after the runtime detaches, then verifies orderly shutdown and automatic unlock.
+`waterwall.windows_kill_switch_rules_unit` checks the production IPv4 forwarding
+and error rules, unlock with a retained sublayer, sublayer permissions, and
+per-run grant identities in memory.
+These tests leave host filtering rules untouched.
+
 On Linux with MinGW x64 and Wine, from this directory:
 
 ```sh
@@ -25,6 +39,11 @@ On Windows, open the chosen native compiler environment, then use `native`,
 `native-release` and `native-debug`. Tests retain the application and launcher
 administrator manifests. Use an elevated test environment for unattended native
 CTest execution; native interactive UAC still needs manual validation.
+The default console-close case requires ConPTY (Windows 10 version 1809 or
+Windows Server 2019 and later). To check a real window close and its OS deadline,
+configure with `cmake --preset native -DWW_FIXTURE_INTERACTIVE_CONSOLE_CLOSE=ON`
+and run the packed fixture from an interactive Windows desktop using the classic
+console host.
 
 The native `waterwall.windows_lifecycle_launcher_fixture` exercises the public
 interface without a client Job: graceful stop, forced launcher exit, controller

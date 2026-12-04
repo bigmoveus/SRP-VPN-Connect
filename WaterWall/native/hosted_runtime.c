@@ -48,7 +48,7 @@ int srpWaterWallHostedRun(const char *core_json, const char *nodes_json,
   ww_startup_result_t startup_result = wwStartupSuccess();
   ww_startup_context_t core_settings_scope = {0};
   wwStartupContextBegin(&core_settings_scope);
-  const bool core_parsed = parseCoreSettings(core_json, strlen(core_json));
+  const bool core_parsed = parseCoreSettings(core_json, strlen(core_json), false);  // no Windows kill switch on phones
   startup_result = wwStartupContextEnd(&core_settings_scope);
   if (!core_parsed) {
     destroyCoreSettings();

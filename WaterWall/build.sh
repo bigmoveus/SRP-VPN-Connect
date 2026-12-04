@@ -8,7 +8,7 @@ esac
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 cd "$root"
-expected=f4a5b3b1a4949d520ad5cd0c60afff8bc921290d
+expected=10a5d4a4fff88fc8e6a76ea7af0d416c75792006
 if [ -d "$root/upstream/.git" ]; then
     actual=$(git -C "$root/upstream" rev-parse HEAD)
     if [ "$actual" != "$expected" ]; then

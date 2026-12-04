@@ -172,7 +172,7 @@ extern "C"
      * The private static test build retains these counts as fixed pool inventories.
      */
 #ifndef WW_LWIP_MAX_TCP_FLOWS
-#define WW_LWIP_MAX_TCP_FLOWS 65536U
+#define WW_LWIP_MAX_TCP_FLOWS WW_LWIP_DEFAULT_TCP_FLOWS
 #endif
 #ifndef WW_LWIP_MAX_UDP_FLOWS
 #define WW_LWIP_MAX_UDP_FLOWS 65536U
@@ -330,16 +330,15 @@ extern "C"
        it does not trigger lwIP's OOSEQ reclamation, and the drops that follow can
        include the very in-order retransmission that would have freed the queue.
 
-       A per-pcb ceiling is what keeps one reordering peer from spending the shared
-       reserve. The 32-pbuf limit stays independent of the scaled receive window
-       and small relative to the shared pool.
-
-       The 32-pbuf limit is the effective production bound. The byte limit is a
-       future-defense guard: at four receive windows it is intentionally
-       unreachable with today's advertised TCP_WND, but remains explicit to keep
-       OOSEQ byte retention bounded if the pbuf limit changes. */
+       The per-pcb pbuf limit stays independent of the scaled receive window.
+       The core selects 32 or 64 pbufs by RAM profile unless an explicit
+       misc.lwip-max-ooseq-pbufs value is configured at startup. The fallback
+       before core configuration is 32. Data beyond the limit is discarded,
+       and SACK reports the retained ranges. The byte limit is a separate
+       guard at four receive windows, beyond the current advertised TCP_WND. */
 #define TCP_OOSEQ_MAX_PBUFS  32
 #define TCP_OOSEQ_MAX_BYTES  (4 * TCP_WND)
+#define TCP_OOSEQ_PBUFS_LIMIT(pcb) wwLwipCapacityOoseqPbufLimit()
 
 /* TCP Maximum segment size. */
 #define TCP_MSS              1460        // 1024
@@ -347,6 +346,11 @@ extern "C"
     /* Negotiate timestamps per connection so peers can distinguish ACKs for original sends from
        retransmissions. This helps avoid slow iOS loss recovery on packet tunnels. */
 #define LWIP_TCP_TIMESTAMPS   1
+
+    /* SACK peers use time-based loss detection (RACK, RFC 8985) instead of the
+       three-duplicate-ACK rule, with one congestion response per recovery episode and
+       timestamp undo of spurious recoveries. See ww/lwip/tcp_rack.h. */
+#define WW_LWIP_TCP_RACK      (LWIP_TCP_SACK_OUT && LWIP_TCP_TIMESTAMPS)
 
     /* Per-connection send capacity; payload storage still comes from the bounded
        process-wide pools in lwippools.h and can apply backpressure earlier. */
@@ -412,7 +416,7 @@ extern "C"
 
        The static fixture keeps a flow/reassembly-derived inventory for deterministic
        exhaustion tests. Neither count grants fragment-input support to the bridges.
-       TCP_OOSEQ_MAX_PBUFS independently bounds retention by one peer; ordinary data
+       TCP_OOSEQ_PBUFS_LIMIT independently bounds retention by one peer; ordinary data
        cannot consume the recovery wrapper or byte allowance. */
 #ifndef WW_LWIP_RX_WRAPPER_POOL_SIZE
 #if WW_LWIP_DYNAMIC_POOLS

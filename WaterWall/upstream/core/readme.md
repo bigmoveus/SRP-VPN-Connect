@@ -154,6 +154,7 @@ them. The defaults are intentionally conservative for ordinary deployments.
 | `log` | object | no | Logger paths, files, levels, and console output settings. |
 | `misc` | object | no | Runtime worker, memory, MTU, and tunnel library settings. |
 | `dns` | object | no | Shared async DNS resolver options and default domain strategy. |
+| `windows-kill-switch` | boolean | no | Set to `true` to arm the machine lock before the packed Windows runtime starts. Defaults to `false`. |
 
 `domain-strategy` is not valid as a top-level option. Configure it as
 `dns.domain-strategy`.
@@ -176,6 +177,43 @@ Example:
 
 The paths are passed to the config loader as written. In normal deployments they
 are relative to the process working directory.
+
+### `windows-kill-switch`
+
+This Windows lab feature requires a packed launcher built with
+`WW_ENABLE_WINDOWS_KILL_SWITCH=ON`. Set the Boolean in the core configuration.
+
+```json
+{
+  "configs": ["reality.json"],
+  "windows-kill-switch": true
+}
+```
+
+The runtime looks across all files in `configs` for an owned `TunDevice` whose
+configured routes cover all of IPv4. With one eligible device, selection is
+automatic. If several qualify, set `"windows-kill-switch-owner": true` inside
+the `settings` of exactly one of them. All nodes in the runtime share its
+approved physical IPv4 uplink permission. [TunDevice settings](https://github.com/radkesvat/WaterWall-Docs/blob/main/docs/02-noderefs/TunDevice.mdx)
+
+With `true`, the launcher arms the host-wide lock before the runtime reads
+the node files. A protected launch automatically replaces a verified protected
+run. Physical traffic remains blocked during the handoff, and tunnel traffic
+can pause while the new run starts. Omitting the setting or using `false` starts
+an ordinary run with the firewall policy already in effect.
+
+On normal close, WaterWall removes its rules after its runtime and helpers exit
+and its recorded adapters disappear. A handled startup failure, including a
+missing or ambiguous TUN owner, also clears the lock once the launcher confirms
+cleanup of the run it owns. Other firewall policies retain their effect. A crash or an unverified
+shutdown can leave WaterWall's lock in place. The next protected launch
+reconciles it. You can also use `Waterwall.exe --kill-switch-unlock` from a local
+elevated console after the protected run has stopped.
+
+Use `Waterwall.exe --kill-switch-status` to query the lock without reading
+configuration. If another filter still uses WaterWall's sublayer after cleanup,
+WaterWall preserves that filter and reports `incomplete` with a failure exit.
+[Windows lifecycle and qualification](tools/windows_launcher/LIFECYCLE.md#windows-kill-switch)
 
 ### `log`
 
@@ -290,13 +328,14 @@ setting nobody chose. This applies to every field in the table, not only to
 | `mtu` | integer | `1500` | Construction-time default for per-node MTUs. Must be a whole number in `68..65535` - RFC 791's minimum IPv4 MTU up to what the field can hold. |
 | `splice` | boolean | `true` | Allow splice on eligible stream chains. `false` disables splice for every chain. Platform support and support from every node are still required; packet chains remain ineligible. |
 | `tcp-tune` | boolean | `true` on Linux; `false` otherwise | Best-effort core startup tuning that raises RAM-based TCP memory thresholds when `splice` is enabled. |
-| `tcp-stack-receive-budget` | integer | `33554432` (32 MiB) | Per-worker userspace TCP receive-window target. `0` disables adaptation; otherwise accepts whole byte counts from `65536` to `1073741824`. |
+| `tcp-stack-receive-budget` | integer | By [RAM profile](#ram-profile) | Per-worker userspace TCP receive-window target. An explicit value takes precedence. Use `0` to disable adaptation or a whole byte count from `65536` to `1073741824`. |
 | `lwip-memory-budget` | integer | `536870912` (512 MiB) | Process-wide byte ceiling for growable userspace stack pools and charged retained packet storage. Accepts whole numbers from `1048576` to the smaller of the platform's `SIZE_MAX` and `9223372036854775807`. |
-| `lwip-max-tcp-flows` | integer | `65536` | Process-wide maximum TCP connection-state objects, including handshakes and closing connections. |
+| `lwip-max-tcp-flows` | integer | `655360` | Process-wide maximum TCP connection-state objects, including handshakes and closing connections. |
 | `lwip-max-udp-flows` | integer | `65536` | Process-wide maximum UDP connection-state objects. |
 | `lwip-max-tcp-listeners` | integer | `1024` | Process-wide maximum userspace TCP listener objects. |
 | `lwip-max-tcp-segments` | integer | `1048576` | Process-wide maximum TCP segment objects used by send, retransmit and receive queues. |
 | `lwip-max-rx-wrappers` | integer | `262144` | Process-wide maximum wrappers retaining input packet storage. |
+| `lwip-max-ooseq-pbufs` | integer | By [RAM profile](#ram-profile) | Per-connection maximum out-of-order packet buffers a userspace TCP receiver keeps while waiting for a gap to fill. An explicit whole number from `1` to `256` takes precedence. |
 | `try-enabling-bbr` | boolean | `true` on Linux; `false` otherwise | Linux-only best-effort startup attempt to enable TCP BBR. |
 | `libs-path` | string | `"libs/"` | Directory used when loading external tunnel libraries. |
 
@@ -319,9 +358,8 @@ Recommended example:
     "mtu": 1500,
     "splice": true,
     "tcp-tune": true,
-    "tcp-stack-receive-budget": 33554432,
     "lwip-memory-budget": 536870912,
-    "lwip-max-tcp-flows": 65536,
+    "lwip-max-tcp-flows": 655360,
     "lwip-max-udp-flows": 65536,
     "lwip-max-tcp-listeners": 1024,
     "lwip-max-tcp-segments": 1048576,
@@ -421,13 +459,13 @@ other TCP parameters. The `tcp_mem` tuning belongs to the core `tcp-tune` phase.
 
 #### Userspace stack capacity (`lwip-*`)
 
-`ConnectionToPackets` and `PacketsToConnection` share these limits across every
-worker and node instance in the process. Configure them in `core.json` before
-startup; changes require restarting WaterWall. The five object limits accept
+`ConnectionToPackets` and `PacketsToConnection` share the byte budget and pool
+object limits across every worker and node instance in the process. Configure
+them in `core.json`. Changes take effect when WaterWall restarts. The five object limits accept
 whole numbers in `1..4294967295`; `0`, fractions, strings and other invalid values
 stop startup. TCP, UDP and listener defaults shown above are for the standard
 build; a custom build can supply different defaults. Explicit core settings take
-precedence. `ram-profile` does not change these limits.
+precedence.
 
 Pools acquire storage as demand grows. Setting a large object limit does not
 preallocate that number of objects, and setting a 512 MiB budget does not reserve
@@ -482,6 +520,14 @@ in the reported total reserved bytes, not added to them.
 count. Byte totals and cumulative counters are decimal strings. The node
 references describe the operation and its API limits.
 
+`lwip-max-ooseq-pbufs` limits the out-of-order queue on each TCP connection.
+The [RAM profile](#ram-profile) sets the default. When an earlier packet is late,
+later packets wait in this queue. At 150 Mbit/s with 1460-byte segments, about
+61 packets can arrive during a 5 ms delay and 245 during a 20 ms delay. lwIP
+drops data beyond the limit, which the sender has to retransmit. In
+`PacketsToConnection`, each queued packet holds one RX wrapper. At a configured
+limit of 256, about 1000 connections with full queues use up the default pool.
+
 `tcp-stack-receive-budget` remains a separate per-worker advertised-window target;
 it does not enlarge the allocator budget. `tcp-tune` controls native kernel
 settings. A `TunDevice -> PacketsToConnection` chain still uses these lwIP limits.
@@ -500,14 +546,14 @@ String values:
 
 Integer values are also accepted:
 
-| Value | Profile |
-| --- | --- |
-| `0` or `1` | S1 memory profile |
-| `2` | S2 memory profile |
-| `3` | M1 memory profile |
-| `4` | M2 memory profile |
-| `5` | L1 memory profile |
-| `6` | L2 memory profile |
+| Value | Profile | Default TCP receive-window target per worker | Default out-of-order buffers per TCP connection | TCP delivery headroom per bridge connection |
+| --- | --- | ---: | ---: | ---: |
+| `0` or `1` | S1 memory profile | 2 MiB | 32 | 2 MiB |
+| `2` | S2 memory profile | 8 MiB | 32 | 2 MiB |
+| `3` | M1 memory profile | 16 MiB | 32 | 4 MiB |
+| `4` | M2 memory profile | 64 MiB | 64 | 8 MiB |
+| `5` | L1 memory profile | 256 MiB | 64 | 12 MiB |
+| `6` | L2 memory profile | 512 MiB | 64 | 16 MiB |
 
 The profile also selects defaults for memory-sensitive node settings. In particular, omitted MuxClient and MuxServer
 `detached-buffer-limit` and `detached-child-limit` values scale from the S1 minimum to the L2 maximum; explicit node

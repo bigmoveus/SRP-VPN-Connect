@@ -118,8 +118,6 @@ enum
     kPtcDefaultMaxTotalPendingBytes = 16777216U,
     kPtcMinMaxTotalPendingBytes     = 65536U,
     kPtcMaxMaxTotalPendingBytes     = 67108864U,
-    /* Fixed headroom for already-delivered input; not a pool allocation size. */
-    kPtcPendingDeliveryHeadroom = 1024U * 1024U,
 
     /*
      * The byte limit alone does not bound memory. Every retained payload owns a
@@ -203,6 +201,7 @@ typedef struct ptc_tstate_s
     interface_route_context_t **routes_v4;
     uint32_t                    route_worker_count;
     uint32_t                    max_pending_bytes;
+    uint32_t                    pending_delivery_headroom;
     uint32_t                    max_total_pending_bytes;
     atomic_uint                 tcp_reserved_bytes;
     uint32_t                    max_pending_entries;
