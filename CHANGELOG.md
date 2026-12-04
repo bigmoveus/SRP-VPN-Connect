@@ -4,6 +4,9 @@ All notable changes to SRP VPN Connect are recorded here. Every commit adds its 
 
 ## Unreleased
 
+### Changed
+- The WaterWall documentation describes our server on the official 1.6.2 and the apps from build 52 and APK 1.2.0 (17): the installation steps download and check 1.6.2 (run again on the server on 4 December 2026), a short "Upgrading from 1.6.0" note says 1.6.2 reads 1.6.0's files as they are, and the Requirements page lists what ran again with 1.6.2 on both sides (the nine connection checks and one full-duplex transfer through each of the 58 chain kinds of the scenario matrix on the iPhone, and a VLESS + TLS profile on Android). The scenario pages still show the 1.6.0 results of 21 November 2026, and the pages say so.
+
 ### Fixed
 - The iOS test bundle builds in Release again, so the Release connection-log test can run: the connection log viewer's test finds `SRPLogViewController` by name, because a Release test bundle cannot link the app's classes.
 - The device matrix works with `SRP_TEST_SSH_HOST` set to the server's name: its path and GeoIP checks also accept the server's address, which the test servers log, and the server-side `Socks5Server` (`ipv4`) and WireGuard settings get the address, which WaterWall 1.6.2 requires there.

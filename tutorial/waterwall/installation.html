@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Installation — WaterWall — SRP VPN Connect Documentation</title>
-<meta name="description" content="Install a WaterWall 1.6.0 server on Ubuntu the way our test server is set up, and install SRP VPN Connect from TestFlight or build it for Android.">
+<meta name="description" content="Install a WaterWall 1.6.2 server on Ubuntu the way our test server is set up, and install SRP VPN Connect from TestFlight or build it for Android.">
 <link rel="stylesheet" href="../assets/css/site.css">
 <script>try{var t=localStorage.getItem('theme');if(t)document.documentElement.setAttribute('data-theme',t)}catch(e){}</script>
 </head>
@@ -15,8 +15,8 @@
 
 <div class="callout evidence">
   <span class="callout-title">Where this page comes from</span>
-  <p>Every file, path, version and setting below was read from our test server on 21 November 2026, after it moved to WaterWall 1.6.0: the official program and its checksum, the service unit, <code>core.json</code>, the NAT scripts, the firewall rules and the certificate renewal hook.</p>
-  <p>The shell history of the original installation was not kept. The commands below produce that same recorded result, but they are not a transcript of what was typed back then. We ran the commands of steps 1 to 3 on our test server on 21 November 2026; the other commands were not run again.</p>
+  <p>Every file, path and setting below was read from our test server on 21 November 2026: the service unit, <code>core.json</code>, the NAT scripts, the firewall rules and the certificate renewal hook. On 4 December 2026 the server moved to WaterWall 1.6.2 with the same files; the program, its version and its checksum below are from that day.</p>
+  <p>The shell history of the original installation was not kept. The commands below produce that same recorded result, but they are not a transcript of what was typed back then. We ran the commands of steps 1 and 2 on our test server on 4 December 2026, and they gave the same program that step 3 had installed there; the other commands were not run again.</p>
 </div>
 
 <h2>What you will end up with</h2>
@@ -36,11 +36,11 @@
 <p>Run every command in this section on the server, as root, over SSH.</p>
 
 <h3 id="server-program">1. Download the official WaterWall program</h3>
-<p>Our server runs the official <a href="https://github.com/radkesvat/WaterWall/releases/tag/v1.6.0">WaterWall 1.6.0 release</a> for 64-bit Linux, unchanged. <strong>Every test result on this site was measured against this exact program.</strong> The checksum below is the one GitHub publishes for this file.</p>
-<pre data-label="Server"><code class="language-bash">mkdir -p /opt/waterwall/staging-1.6.0
-cd /opt/waterwall/staging-1.6.0
-curl -fLO https://github.com/radkesvat/WaterWall/releases/download/v1.6.0/Waterwall-linux-gcc-x64.zip
-echo "530c5305df44f5b2995e92fd6811125cb9e0543a3182c570561e53076a94c269  Waterwall-linux-gcc-x64.zip" | sha256sum -c -
+<p>Our server runs the official <a href="https://github.com/radkesvat/WaterWall/releases/tag/v1.6.2">WaterWall 1.6.2 release</a> for 64-bit Linux, unchanged. The checksum below is the one GitHub publishes for this file.</p>
+<pre data-label="Server"><code class="language-bash">mkdir -p /opt/waterwall/staging-1.6.2
+cd /opt/waterwall/staging-1.6.2
+curl -fLO https://github.com/radkesvat/WaterWall/releases/download/v1.6.2/Waterwall-linux-gcc-x64.zip
+echo "00a0ca152c1da92686ef65dc1c9f1bf365d2087c68326bf869b29c5666f78d73  Waterwall-linux-gcc-x64.zip" | sha256sum -c -
 apt-get install -y unzip
 unzip -o Waterwall-linux-gcc-x64.zip -d unpacked
 chmod 755 unpacked/Waterwall</code></pre>
@@ -50,7 +50,7 @@ chmod 755 unpacked/Waterwall</code></pre>
 sha256sum unpacked/Waterwall</code></pre>
 <div class="callout verify">
   <span class="callout-title">Check</span>
-  It prints <code>Waterwall version 1.6.0</code>, and the SHA-256 is <code>561ef059d41cc272b2b73f90b628069df6327fc07ede26d181baa490ea26a1d9</code>, the same as on our server.
+  It prints <code>Waterwall version 1.6.2</code>, and the SHA-256 is <code>31d8950432c6d22fb4655943e0dfb4a11f59cb1ccb786920b9242c6e42bc8c07</code>, the same as on our server.
 </div>
 
 <h3>3. Install the program</h3>
@@ -170,7 +170,7 @@ systemctl status waterwall.service</code></pre>
 </div>
 
 <h2>Upgrading WaterWall</h2>
-<p>Each time our server changes its program, the previous program, <code>core.json</code> and the firewall rules are first copied to a backup folder such as <code>/opt/waterwall/backup-before-1.6.0-20261121/</code>. To upgrade:</p>
+<p>Each time our server changes its program, the previous program, <code>core.json</code> and the firewall rules are first copied to a backup folder such as <code>/opt/waterwall/backup-before-1.6.2-20261204/</code>. To upgrade:</p>
 <ol>
   <li>Download and check the new release as in steps 1 and 2.</li>
   <li>Copy the old program and <code>core.json</code> into a backup folder.</li>
@@ -178,7 +178,10 @@ systemctl status waterwall.service</code></pre>
   <li>Run <code>systemctl restart waterwall.service</code>.</li>
 </ol>
 <p>To go back, copy the backup program over <code>/opt/waterwall/Waterwall</code> and restart.</p>
-<p>Keep the server and the app on the same WaterWall version. Every test result on this site was measured with WaterWall 1.6.0 on both.</p>
+<p>Keep the server and the app on the same WaterWall version. The scenario pages of this site were measured with WaterWall 1.6.0 on both; the checks that ran again with 1.6.2 on both are on the <a href="requirements.html#versions-we-tested">Requirements</a> page.</p>
+
+<h3 id="upgrade-from-1-6-0">Upgrading from 1.6.0</h3>
+<p>WaterWall 1.6.2 reads the configuration files of 1.6.0 as they are. Our server moved from 1.6.0 to 1.6.2 with no change to its 48 files, and the service listened on the same ports afterwards. 1.6.1 changed how <code>Ping</code> and <code>Ping6</code> frame their packets, so both ends of such a chain need 1.6.1 or later; our server has no such chain.</p>
 
 <h3 id="upgrade-from-1-5-42">Upgrading from 1.5.42</h3>
 <p>WaterWall 1.6.0 refuses two things our 1.5.42 configuration files had. As with the names below, one of them in any file stops the whole program at start, so change the files before you install the new program. Eight of our server's 45 files changed:</p>
@@ -211,8 +214,8 @@ sysctl -w "net.ipv4.tcp_rmem=4096 131072 6291456" "net.ipv4.tcp_wmem=4096 16384 
 <h3>iPhone or iPad</h3>
 <p>SRP VPN Connect is distributed as a public TestFlight beta. You do not need a developer account.</p>
 <div class="callout tip">
-  <span class="callout-title">Use build 51 or later</span>
-  Build 51 contains WaterWall 1.6.0, the same as our server, with the node chain, Import JSON and Settings that the <a href="ui-guide.html">UI guide</a> describes. Our WaterWall tests ran on build 49's code, and builds 50 and 51 change nothing in WaterWall. Build 47 contains WaterWall 1.5.42, and builds before it have the former WaterWall form. If TestFlight still shows an older build, update the app: its WaterWall profiles stay, and a profile with QUIC over TCP takes the 1.6.0 form when the app reads it. On Android, use APK 1.2.0 (16) or later.
+  <span class="callout-title">Use build 52 or later</span>
+  Build 52 contains WaterWall 1.6.2, the same as our server, with the node chain, Import JSON and Settings that the <a href="ui-guide.html">UI guide</a> describes, and keeps a connection log in TestFlight builds. Builds 48 to 51 contain WaterWall 1.6.0, build 47 contains 1.5.42, and builds before it have the former WaterWall form. If TestFlight still shows an older build, update the app: its profiles stay. On Android, use APK 1.2.0 (17) or later.
 </div>
 <ol>
   <li>On your iPhone or iPad, install <strong>TestFlight</strong> from the App Store.</li>
