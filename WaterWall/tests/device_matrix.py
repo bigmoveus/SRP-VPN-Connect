@@ -40,6 +40,9 @@ class DeviceMatrix(SupportedMatrix):
     def __init__(self, args):
         super().__init__(args)
         self.host = os.environ.get("SRP_TEST_SSH_HOST")
+        # SRP_TEST_SSH_HOST may be a name; the test servers log addresses, and address settings need one
+        self.server_ip = socket.gethostbyname(self.host) if self.host else None
+        self.server_addresses = {"127.0.0.1"} | ({self.host, self.server_ip} if self.host else set())
         self.binary = os.environ.get("SRP_TEST_PEER_BINARY")
         self.url = os.environ.get("SRP_TEST_HTTP_URL")
         # The same HTTPS test server at an address on the server other than its public one: iOS keeps the
@@ -149,10 +152,10 @@ class DeviceMatrix(SupportedMatrix):
         nodes = self.build_peer_config(item, client_path)
         nodes[0]["settings"]["address"] = self.host
         if mode == "wireguard":
-            nodes[0]["settings"].update({"listen-address": self.host, "source-ip": self.host})
+            nodes[0]["settings"].update({"listen-address": self.server_ip, "source-ip": self.server_ip})
         for node in nodes:
             if node["type"] == "Socks5Server":
-                node["settings"]["ipv4"] = self.host
+                node["settings"]["ipv4"] = self.server_ip
             if os.environ.get("SRP_TEST_PEER_DEBUG") == "1" and node["type"] in ("HttpServer", "VmessServer", "Socks5Server", "HttpProxyServer"):
                 node["settings"]["verbose"] = True
             for key in ("cert-file", "key-file"):
@@ -726,7 +729,7 @@ class DeviceMatrix(SupportedMatrix):
                 # Through the tunnel the test server sees the server itself or a tunnel address, never the phone's network.
                 lines = self.ssh(f"tail -n +{stress_lines + 1} {stress_log} | grep 'srp-live=' || true")
                 addresses = sorted(set(re.findall(r"^(\S+) - - ", lines, re.M)))
-                inside = bool(addresses) and all(address in (self.host, "127.0.0.1") or address.startswith("10.") for address in addresses)
+                inside = bool(addresses) and all(address in self.server_addresses or address.startswith("10.") for address in addresses)
                 result["path"] = {"status": "passed" if inside else "failed", "addresses": addresses}
             if name.startswith("geoip-"):
                 # The reference server logs each download with its client address: the office address means the
@@ -735,7 +738,7 @@ class DeviceMatrix(SupportedMatrix):
                                       self.ssh(f"tail -n +{reference_lines + 1} {reference_log}"), re.M)
                 sources = set(filter(None, os.environ.get("SRP_TEST_ALLOWED_SOURCE", "").split(",")))
                 direct = sum(address in sources for address in requests)
-                proxied = sum(address in (self.host, "127.0.0.1") for address in requests)
+                proxied = sum(address in self.server_addresses for address in requests)
                 expected = "proxied" if name == "geoip-default-proxy" else "direct"
                 routed = (direct > 0 and proxied == 0) if expected == "direct" else (proxied > 0 and direct == 0)
                 result["routing"] = {"status": "passed" if routed else "failed", "expected": expected,
