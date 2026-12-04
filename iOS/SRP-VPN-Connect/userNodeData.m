@@ -127,7 +127,8 @@ static void SRPDiscardStagedSecrets(NSSet<NSString *> *keys) {
             NodeModel *draft = [profile copy];
             NSDictionary *saved = row;
             if ([CheckConnectData convertLegacyWaterWallProfile:draft geoIPUpdateURL:&geoIPUpdateURL] || row[@"password"] || row[@"ww_outer_secret"] ||
-                row[@"wg_conf"] || row[@"wg_private_key"] || row[@"wg_preshared_key"] || row[@"ae_license"] || row[@"ovpn_profile"]) {
+                row[@"wg_conf"] || row[@"wg_private_key"] || row[@"wg_preshared_key"] || row[@"ae_license"] || row[@"ovpn_profile"] ||
+                row[@"ae_mode"]) {   // Aether's former mode field, dropped with Private mode
                 saved = [CheckConnectData storedParametersForProfile:draft stagingSecrets:staged geoIPUpdateURL:&geoIPUpdateURL];
                 if (!saved) failed = YES;
             }

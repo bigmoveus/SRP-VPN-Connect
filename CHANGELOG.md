@@ -23,6 +23,7 @@ All notable changes to SRP VPN Connect are recorded here. Every commit adds its 
 - Cancelling or replacing a pending iOS connection prevents its later start. The app recognizes renamed VPN configurations, and a saved certificate exception applies to the profile that requested it.
 - The WaterWall startup and health checks on iOS now test a remote DNS server for UDP-only VMess over a TCP carrier, including when Remote DNS (Fake IP) is on.
 - WaterWall now delivers UDP datagrams queued at connection startup in arrival order, including empty datagrams. Closing the flow releases queued packets, and each flow retains at most 64 datagrams, 64 KiB of payload, and 1 MiB of buffer storage.
+- On iOS, a saved Aether profile that still carries the mode field of the removed Private mode is saved again without it when the profile list loads, as before the profile list kept rows that need no other change.
 
 ## 1.2.0 (51) - 2026-11-22
 
