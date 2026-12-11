@@ -4,6 +4,8 @@ All notable changes to SRP VPN Connect are recorded here. Every commit adds its 
 
 ## Unreleased
 
+## 1.2.0 (53) - 2026-12-11
+
 ### Added
 - WaterWall's Import JSON screen also takes share links and QR codes, on iPhone and Android. **A ww:// link or JSON** → **Paste** reads `ww://br/` (unpadded Base64URL of the JSON compressed with Brotli, the default form for sharing), `ww://js/` followed by the JSON (as it is or percent-encoded), or the text of a JSON file; the scheme may be in either case and the spaces of a paste are ignored. **QR code** reads one of these from the camera or from a photo. Every source goes through the same checks as a file, with the same 1 MB limit, and a broken link says what is wrong with it. iOS asks for the camera only when the camera is chosen; Android uses the Brotli decoder `org.brotli:dec` and the QR reader of ZXing.
 - WaterWall profiles may use `PreConnectClient`, which keeps open connections ready so that a new connection skips the TCP and TLS handshakes. It goes after the node that writes the destination (`VlessClient`, `VmessClient`, `TrojanClient`) and before the transport, for example `VlessClient` → `PreConnectClient` → `TlsClient` → `TcpConnector`; WaterWall refuses it elsewhere. The host test starts and stops such a chain, and the live iPhone test takes a profile as a share link in `SRP_WW_SHARE_LINK`.
