@@ -38,6 +38,7 @@
 
 #import <TargetConditionals.h>
 #if TARGET_OS_IPHONE
+#import <CoreImage/CoreImage.h>
 #import "CreateVC.h"
 #import "HomeProtocolView.h"
 #import "SRPProtocolViewController.h"
@@ -72,6 +73,7 @@
 - (instancetype)initWithModel:(NodeModel *)model nodeName:(NSString *)name insertingAfter:(NSString *)previous;
 - (instancetype)initWithModel:(NodeModel *)model;
 - (void)loadFileAtURL:(NSURL *)url;
+- (void)loadShareText:(NSString *)text source:(NSString *)source;
 - (void)save;
 - (void)import;
 - (void)typeChanged;
@@ -3694,7 +3696,9 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
     NSString *application = environment[@"SRP_WW_APPLICATION"] ?: @"vless";
     NSString *outer = environment[@"SRP_WW_OUTER"] ?: @"bgp4";
     NSString *customConfig = environment[@"SRP_WW_CONFIG_JSON"];
-    NSString *chainJSON = environment[@"SRP_WW_CHAIN_JSON"];
+    // A ww://js/ or ww://br/ link goes through the same reader as the import screen's Paste and QR rows
+    NSString *chainJSON = environment[@"SRP_WW_CHAIN_JSON"] ?:
+        (environment[@"SRP_WW_SHARE_LINK"] ? [SRPWaterWallNodeChain JSONFromShareText:environment[@"SRP_WW_SHARE_LINK"] error:nil] : nil);
     if (chainJSON.length > 0) {
         NSString *problem = nil;
         if ([SRPWaterWallNodeChain documentWithJSON:chainJSON error:&problem] == nil) {
@@ -6724,6 +6728,80 @@ static uint16_t SRPTestLoopbackPort(int *descriptor, BOOL listening) {
     } @finally {
         [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
     }
+}
+
+/// The config of a shared link: what `brotli -q 11` and unpadded Base64URL make of it (scratch sample of 2026-12-11)
+static NSString *const SRPWWShareJSON = @"{\"name\":\"پروفایل اشتراکی\",\"nodes\":[{\"name\":\"input\",\"type\":\"HintConnectionIN\",\"settings\":{},\"next\":\"vless\"},{\"name\":\"vless\",\"type\":\"VlessClient\",\"settings\":{\"uuid\":\"00112233-4455-6677-8899-aabbccddeeff\",\"address\":\"dest_context->address\",\"port\":\"dest_context->port\"},\"next\":\"tls\"},{\"name\":\"tls\",\"type\":\"TlsClient\",\"settings\":{\"sni\":\"vpn.example.com\",\"verify\":true},\"next\":\"uplink\"},{\"name\":\"uplink\",\"type\":\"TcpConnector\",\"settings\":{\"address\":\"vpn.example.com\",\"port\":443,\"nodelay\":true}}]}";
+static NSString *const SRPWWShareBrotliLink = @"ww://br/oagPAGJRYMfCEBqNH4dByeYIg4c496S751sLrKn6RwWIL_I0NbZ9CBl9uckwJjYRfC3aLDpdfa1thlyFFw5M8qjhsNsMYh08H9I2loK1bHcVj6HEDzbb8BLd6RcMO9Hf_TV_p85Yr_AuYLB5yBHMiXGlvIugJ5DciTDXh9s5o2n5YCALff-4oIzxYL9zmGBhUhTjZUoOkr-539czQgkyU4Jdhe4Z7N7h28lkOp3N5vPFAgjiQszm11strSZSo9C130CSGe_ztoP7bQcfgh3welgzVk-H32UgG0PBYlNSkKGh99N0QUCZzXV6Eu3L8eLBpk8QDHbD0l7btcT5HQ";
+
+- (void)testWaterWallShareLinksGiveTheirJSON {
+    NSString *error = @"unset";
+    XCTAssertEqualObjects([SRPWaterWallNodeChain JSONFromShareText:SRPWWShareBrotliLink error:&error], SRPWWShareJSON);
+    XCTAssertNil(error);
+    NSString *upper = [@"WW://BR/" stringByAppendingString:[SRPWWShareBrotliLink substringFromIndex:8]];
+    NSString *pasted = [NSString stringWithFormat:@"  %@\n", upper];
+    XCTAssertEqualObjects([SRPWaterWallNodeChain JSONFromShareText:pasted error:nil], SRPWWShareJSON,
+                          @"The scheme in either case, with the spaces a paste brings");
+    XCTAssertEqualObjects([SRPWaterWallNodeChain JSONFromShareText:[@"ww://js/" stringByAppendingString:SRPWWShareJSON] error:nil], SRPWWShareJSON);
+    NSString *encoded = [SRPWWShareJSON stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet];
+    XCTAssertEqualObjects([SRPWaterWallNodeChain JSONFromShareText:[@"ww://js/" stringByAppendingString:encoded] error:nil], SRPWWShareJSON);
+    XCTAssertEqualObjects([SRPWaterWallNodeChain JSONFromShareText:SRPWWShareJSON error:nil], SRPWWShareJSON, @"A file's own JSON");
+    NSDictionary *document = [SRPWaterWallNodeChain documentWithJSON:SRPWWShareJSON error:&error];
+    XCTAssertNotNil(document, @"%@", error);
+    XCTAssertEqualObjects([[SRPWaterWallNodeChain chainOfDocument:document] valueForKey:@"type"],
+                          (@[@"HintConnectionIN", @"VlessClient", @"TlsClient", @"TcpConnector"]));
+}
+
+- (void)testWaterWallShareLinksRefuseBrokenText {
+    NSString *payload = [SRPWWShareBrotliLink substringFromIndex:8];
+    NSDictionary<NSString *, NSString *> *cases = @{
+        @"": @"There is no text to import.",
+        @"ww://xz/abc": @"This WaterWall link is neither ww://js/ nor ww://br/.",
+        @"ww://br/***": @"The ww://br/ link is not valid Base64URL.",
+        [@"ww://br/" stringByAppendingString:[payload substringToIndex:payload.length / 2 / 4 * 4]]:
+            @"The ww://br/ link does not hold Brotli-compressed UTF-8 text of at most 1 MB.",
+    };
+    for (NSString *text in cases) {
+        NSString *error = nil;
+        XCTAssertNil([SRPWaterWallNodeChain JSONFromShareText:text error:&error], @"%@", text);
+        XCTAssertEqualObjects(error, cases[text], @"%@", text);
+    }
+}
+
+- (void)testWaterWallShareLinkReadsFromAQRCodeImage {
+    CIFilter *generator = [CIFilter filterWithName:@"CIQRCodeGenerator"];
+    [generator setValue:[SRPWWShareBrotliLink dataUsingEncoding:NSUTF8StringEncoding] forKey:@"inputMessage"];
+    [generator setValue:@"M" forKey:@"inputCorrectionLevel"];
+    CIImage *code = [generator.outputImage imageByApplyingTransform:CGAffineTransformMakeScale(8, 8)];
+    CIContext *context = [CIContext contextWithOptions:nil];
+    CGImageRef image = [context createCGImage:code fromRect:code.extent];
+    XCTAssertTrue(image != NULL);
+    NSString *text = [SRPWaterWallNodeChain shareTextInQRImage:image];
+    CGImageRelease(image);
+    XCTAssertEqualObjects(text, SRPWWShareBrotliLink);
+    XCTAssertEqualObjects([SRPWaterWallNodeChain JSONFromShareText:text error:nil], SRPWWShareJSON);
+}
+
+- (void)testWaterWallImportScreenTakesAPastedLink {
+    NodeModel *model = [NodeModel new];
+    model.protocolType = @"waterwall";
+    model.waterwallChainJSON = [SRPWaterWallNodeChain JSONWithDocument:[SRPWaterWallNodeChain emptyDocument]];
+    UITableViewController *screen = [[NSClassFromString(@"SRPWaterWallImportViewController") alloc] initWithModel:model];
+    [screen loadViewIfNeeded];
+    UIButton *importButton = [screen valueForKey:@"importButton"];
+    XCTAssertEqual([screen tableView:screen.tableView numberOfRowsInSection:0], 3, @"File, paste and QR code");
+    [screen loadShareText:@"ww://br/***" source:@"Clipboard"];
+    XCTAssertFalse(importButton.enabled);
+    UITableViewCell *banner = [screen tableView:screen.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:2]];
+    XCTAssertEqualObjects(banner.detailTextLabel.text, @"The ww://br/ link is not valid Base64URL.");
+    [screen loadShareText:SRPWWShareBrotliLink source:@"Clipboard"];
+    XCTAssertTrue(importButton.enabled);
+    XCTAssertEqualObjects([screen tableView:screen.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0]].textLabel.text,
+                          @"Clipboard");
+    [screen import];
+    XCTAssertEqualObjects(model.waterwallChainJSON,
+                          [SRPWaterWallNodeChain JSONWithDocument:[SRPWaterWallNodeChain documentWithJSON:SRPWWShareJSON error:nil]]);
+    XCTAssertEqualObjects(model.server, @"vpn.example.com");
 }
 
 - (void)testSettingsChooseTheWaterWallInputForEveryProfile {

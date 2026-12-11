@@ -1,5 +1,8 @@
 #import "SRPWaterWallChainConfig.h"
 
+#import <compression.h>
+#import <CoreImage/CoreImage.h>
+
 // PacketsToConnection's fake DNS: lookups get placeholder addresses, so the connection carries the name to the server
 static NSDictionary *SRPWWFakeDNSSettings(void) {
     return @{@"enabled": @YES, @"address": @"198.18.0.2", @"port": @53, @"network": @"100.64.0.0",
@@ -1543,6 +1546,77 @@ static id SRPWWParsedProfile(NSString *text, NSString **problem) {
 
 + (NSInteger)portForInput:(NSString *)input {
     return [input isEqualToString:SRPWaterWallInputSOCKS5] ? 1080 : [input isEqualToString:SRPWaterWallInputHTTP] ? 8080 : 0;
+}
+
+/// Raw Brotli (RFC 7932) to bytes, nil when the stream is broken, truncated or larger than limit
+static NSData *SRPWWBrotliDecoded(NSData *input, NSUInteger limit) {
+    compression_stream stream;
+    if (compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_BROTLI) != COMPRESSION_STATUS_OK) return nil;
+    NSMutableData *output = [NSMutableData data];
+    uint8_t buffer[65536];
+    stream.src_ptr = input.bytes;
+    stream.src_size = input.length;
+    compression_status status;
+    do {
+        stream.dst_ptr = buffer;
+        stream.dst_size = sizeof(buffer);
+        status = compression_stream_process(&stream, COMPRESSION_STREAM_FINALIZE);
+        size_t produced = sizeof(buffer) - stream.dst_size;
+        [output appendBytes:buffer length:produced];
+        // A truncated stream makes no progress once its input is gone
+        if (output.length > limit || (status == COMPRESSION_STATUS_OK && produced == 0 && stream.src_size == 0)) {
+            status = COMPRESSION_STATUS_ERROR;
+        }
+    } while (status == COMPRESSION_STATUS_OK);
+    compression_stream_destroy(&stream);
+    return status == COMPRESSION_STATUS_END ? output : nil;
+}
+
++ (NSString *)JSONFromShareText:(NSString *)text error:(NSString **)error {
+    NSString *trimmed = [text isKindOfClass:NSString.class]
+        ? [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"";
+    NSString *problem = nil, *json = nil;
+    NSRange scheme = [trimmed rangeOfString:@"ww://" options:NSAnchoredSearch | NSCaseInsensitiveSearch];
+    if (trimmed.length == 0) {
+        problem = @"There is no text to import.";
+    } else if (scheme.location == NSNotFound) {
+        // A file or pasted JSON as it is
+        json = trimmed;
+    } else if ([trimmed rangeOfString:@"ww://js/" options:NSAnchoredSearch | NSCaseInsensitiveSearch].location != NSNotFound) {
+        json = [trimmed substringFromIndex:8];
+        // A link may carry the JSON percent-encoded
+        if (![json hasPrefix:@"{"]) json = json.stringByRemovingPercentEncoding ?: json;
+    } else if ([trimmed rangeOfString:@"ww://br/" options:NSAnchoredSearch | NSCaseInsensitiveSearch].location != NSNotFound) {
+        NSMutableString *base64 = [[[[trimmed substringFromIndex:8] stringByReplacingOccurrencesOfString:@"-" withString:@"+"]
+                                      stringByReplacingOccurrencesOfString:@"_" withString:@"/"] mutableCopy];
+        if (base64.length % 4 == 1) base64 = nil;
+        while (base64.length % 4 != 0) [base64 appendString:@"="];
+        NSData *compressed = base64.length ? [[NSData alloc] initWithBase64EncodedString:base64 options:0] : nil;
+        NSData *data = compressed.length ? SRPWWBrotliDecoded(compressed, 1048576) : nil;
+        json = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+        if (json == nil) {
+            problem = compressed.length == 0 ? @"The ww://br/ link is not valid Base64URL."
+                                             : @"The ww://br/ link does not hold Brotli-compressed UTF-8 text of at most 1 MB.";
+        }
+    } else {
+        problem = @"This WaterWall link is neither ww://js/ nor ww://br/.";
+    }
+    if (json != nil && json.length > 1048576) {
+        json = nil;
+        problem = @"The config is larger than 1 MB.";
+    }
+    if (error) *error = problem;
+    return json;
+}
+
++ (NSString *)shareTextInQRImage:(CGImageRef)image {
+    CIDetector *detector = [CIDetector detectorOfType:CIDetectorTypeQRCode context:nil
+                                              options:@{CIDetectorAccuracy: CIDetectorAccuracyHigh}];
+    for (CIFeature *feature in [detector featuresInImage:[CIImage imageWithCGImage:image]]) {
+        NSString *text = [feature isKindOfClass:CIQRCodeFeature.class] ? ((CIQRCodeFeature *)feature).messageString : nil;
+        if (text.length > 0) return text;
+    }
+    return nil;
 }
 
 + (NSDictionary *)documentWithJSON:(NSString *)json error:(NSString **)error {

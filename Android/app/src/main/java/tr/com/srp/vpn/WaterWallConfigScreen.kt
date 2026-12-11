@@ -336,8 +336,29 @@ internal fun importedDocument(bytes: ByteArray?): Pair<Map<String, Any?>?, Strin
     val text = runCatching {
         Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
     }.getOrNull() ?: return null to "The file is not UTF-8 text."
-    return NodeChain.documentWithJson(text.removePrefix("﻿"))   // a byte order mark is not part of the JSON
+    return importedShareText(text.removePrefix("﻿"))   // a byte order mark is not part of the JSON
 }
+
+/** A pasted or scanned text, or a file's: a ww://js/ or ww://br/ link, or the JSON itself */
+internal fun importedShareText(text: String?): Pair<Map<String, Any?>?, String?> {
+    val (json, problem) = ShareLink.jsonFromShareText(text)
+    return if (json == null) null to problem else NodeChain.documentWithJson(json)
+}
+
+/** A picked photo's QR code text, read from a copy scaled to at most 2048 pixels a side */
+private fun qrTextInImage(context: android.content.Context, uri: android.net.Uri): String? = runCatching {
+    val resolver = context.contentResolver
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 2048) sample *= 2
+    val bitmap = resolver.openInputStream(uri)?.use {
+        android.graphics.BitmapFactory.decodeStream(it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+    } ?: return null
+    val pixels = IntArray(bitmap.width * bitmap.height)
+    bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+    ShareLink.qrText(pixels, bitmap.width, bitmap.height)
+}.getOrNull()
 
 internal fun importFooter(document: Map<String, Any?>) =
     "${NodeChain.summary(document)}: ${NodeChain.chain(document).size} nodes on the chain. Import replaces the profile's chain."
@@ -383,6 +404,20 @@ fun WaterWallImportPage(draft: Profile, onChange: (Profile) -> Unit, onBack: () 
         document = checked
         problem = reason
     }
+    fun load(text: String?, source: String) {
+        fileName = source
+        val (checked, reason) = importedShareText(text)
+        document = checked
+        problem = reason
+    }
+    val camera = rememberLauncherForActivityResult(com.journeyapps.barcodescanner.ScanContract()) { result ->
+        result.contents?.let { load(it, "QR code") }
+    }
+    val photo = rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val text = qrTextInImage(context, uri)
+        if (text != null) load(text, "QR code in a photo") else { fileName = "Photo"; document = null; problem = "No QR code was found in the photo." }
+    }
     Column(Modifier.fillMaxSize().background(colors.groupedBackground)) {
         NavBar("", left = { RoundBarButton(Glyph.Back, "Back", onClick = onBack) })
         Column(Modifier.weight(1f).navigationBarsPadding().verticalScroll(rememberScrollState())) {
@@ -395,6 +430,33 @@ fun WaterWallImportPage(draft: Profile, onChange: (Profile) -> Unit, onBack: () 
                         Label(fileName ?: "No file chosen", color = if (fileName != null) colors.label else colors.secondaryLabel, modifier = Modifier.weight(1f), maxLines = 2)
                         Spacer(Modifier.width(8.dp))
                         Label("Choose File", color = colors.blue, modifier = Modifier.clickable(role = Role.Button) { choose.launch(arrayOf("*/*")) }.padding(6.dp))
+                    }
+                }
+                row {
+                    PressableRow(null) {
+                        GlyphIcon(Glyph.Doc, colors.blue, 22.dp)
+                        Spacer(Modifier.width(14.dp))
+                        Label("A ww:// link or JSON", color = colors.label, modifier = Modifier.weight(1f), maxLines = 2)
+                        Spacer(Modifier.width(8.dp))
+                        Label("Paste", color = colors.blue, modifier = Modifier.clickable(role = Role.Button) {
+                            val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            load(clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString(), "Clipboard")
+                        }.padding(6.dp))
+                    }
+                }
+                row {
+                    PressableRow(null) {
+                        GlyphIcon(Glyph.Doc, colors.blue, 22.dp)
+                        Spacer(Modifier.width(14.dp))
+                        Label("QR code", color = colors.label, modifier = Modifier.weight(1f), maxLines = 2)
+                        Spacer(Modifier.width(8.dp))
+                        Label("Camera", color = colors.blue, modifier = Modifier.clickable(role = Role.Button) {
+                            camera.launch(com.journeyapps.barcodescanner.ScanOptions()
+                                .setDesiredBarcodeFormats(com.journeyapps.barcodescanner.ScanOptions.QR_CODE)
+                                .setPrompt("Point the camera at the QR code of a WaterWall config")
+                                .setBeepEnabled(false).setOrientationLocked(false))
+                        }.padding(6.dp))
+                        Label("Photo", color = colors.blue, modifier = Modifier.clickable(role = Role.Button) { photo.launch("image/*") }.padding(6.dp))
                     }
                 }
             }

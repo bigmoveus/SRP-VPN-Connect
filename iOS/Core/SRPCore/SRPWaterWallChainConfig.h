@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -64,6 +65,11 @@ FOUNDATION_EXPORT NSString *const SRPWaterWallHintPacket;
 
 /// A file or saved profile, checked as an import is: nil with *error naming the node or reference at fault
 + (nullable NSDictionary *)documentWithJSON:(nullable NSString *)json error:(NSString * _Nullable * _Nullable)error;
+/// The JSON of a shared config: `ww://js/<json>`, `ww://br/<Brotli, unpadded Base64URL>` or the JSON text itself, as
+/// pasted or read from a QR code. nil with *error when the text is neither.
++ (nullable NSString *)JSONFromShareText:(nullable NSString *)text error:(NSString * _Nullable * _Nullable)error;
+/// The text of the first QR code in an image (a photo or screenshot of a shared config), nil when there is none
++ (nullable NSString *)shareTextInQRImage:(CGImageRef)image;
 /// Structural checks for a draft, so existing profiles can be repaired one edit at a time.
 + (nullable NSString *)validationErrorForDocument:(NSDictionary *)document;
 /// Checks a complete profile's structure and compatibility with the bundled WaterWall nodes.

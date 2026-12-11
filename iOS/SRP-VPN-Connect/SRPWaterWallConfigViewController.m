@@ -4,6 +4,8 @@
 #import <SRPCore/SRPGeoIPDatabase.h>
 #import <SRPCore/SRPWaterWallChainConfig.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <AVFoundation/AVFoundation.h>
+#import <PhotosUI/PhotosUI.h>
 
 #pragma mark - Shared pieces
 
@@ -395,11 +397,90 @@ static void SRPWWHighlight(UITextView *textView) {
 
 #pragma mark - Import JSON
 
-@interface SRPWaterWallImportViewController : UITableViewController <UIDocumentPickerDelegate>
+/// Reads one QR code with the camera and hands its text back once
+@interface SRPQRScannerViewController : UIViewController <AVCaptureMetadataOutputObjectsDelegate>
+@property (nonatomic, copy) void (^found)(NSString *text);
+@end
+
+@implementation SRPQRScannerViewController {
+    AVCaptureSession *_session;
+    AVCaptureVideoPreviewLayer *_preview;
+    BOOL _done;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.blackColor;
+    self.title = @"Scan QR Code";
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+                                                                                          target:self action:@selector(cancel)];
+    _session = [AVCaptureSession new];
+    AVCaptureDevice *camera = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    AVCaptureDeviceInput *input = camera ? [AVCaptureDeviceInput deviceInputWithDevice:camera error:nil] : nil;
+    AVCaptureMetadataOutput *output = [AVCaptureMetadataOutput new];
+    if (input == nil || ![_session canAddInput:input] || ![_session canAddOutput:output]) {
+        UILabel *label = [UILabel new];
+        label.text = @"The camera is not available.";
+        label.textColor = UIColor.whiteColor;
+        label.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.view addSubview:label];
+        [NSLayoutConstraint activateConstraints:@[[label.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+                                                  [label.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor]]];
+        return;
+    }
+    [_session addInput:input];
+    [_session addOutput:output];
+    [output setMetadataObjectsDelegate:self queue:dispatch_get_main_queue()];
+    output.metadataObjectTypes = @[AVMetadataObjectTypeQRCode];
+    _preview = [AVCaptureVideoPreviewLayer layerWithSession:_session];
+    _preview.videoGravity = AVLayerVideoGravityResizeAspectFill;
+    [self.view.layer addSublayer:_preview];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    _preview.frame = self.view.bounds;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    AVCaptureSession *session = _session;
+    // startRunning blocks, so it stays off the main thread
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ [session startRunning]; });
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    AVCaptureSession *session = _session;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ [session stopRunning]; });
+}
+
+- (void)captureOutput:(AVCaptureOutput *)output didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)objects
+       fromConnection:(AVCaptureConnection *)connection {
+    for (AVMetadataObject *object in objects) {
+        NSString *text = [object isKindOfClass:AVMetadataMachineReadableCodeObject.class]
+            ? ((AVMetadataMachineReadableCodeObject *)object).stringValue : nil;
+        if (_done || text.length == 0) continue;
+        _done = YES;
+        void (^found)(NSString *) = self.found;
+        [self dismissViewControllerAnimated:YES completion:^{ if (found) found(text); }];
+        return;
+    }
+}
+
+- (void)cancel {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end
+
+@interface SRPWaterWallImportViewController : UITableViewController <UIDocumentPickerDelegate, PHPickerViewControllerDelegate>
 
 - (instancetype)initWithModel:(NodeModel *)model;
 /// Reads and checks a chosen file (the document picker's copy)
 - (void)loadFileAtURL:(NSURL *)url;
+/// Checks a pasted or scanned text: a ww://js/ or ww://br/ link or JSON. source names where it came from.
+- (void)loadShareText:(NSString *)text source:(NSString *)source;
 
 @end
 
@@ -449,7 +530,7 @@ static void SRPWWHighlight(UITextView *textView) {
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 1 ? 4 : 1;
+    return section == 1 ? 4 : section == 0 ? 3 : 1;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -470,15 +551,19 @@ static void SRPWWHighlight(UITextView *textView) {
     cell.textLabel.numberOfLines = 0;
     cell.detailTextLabel.numberOfLines = 0;
     if (indexPath.section == 0) {
-        cell.imageView.image = [UIImage systemImageNamed:@"doc"];
-        cell.textLabel.text = _fileName ?: @"No file chosen";
-        cell.textLabel.textColor = _fileName ? UIColor.labelColor : UIColor.secondaryLabelColor;
-        UIButton *choose = [UIButton buttonWithType:UIButtonTypeSystem];
-        [choose setTitle:@"Choose File" forState:UIControlStateNormal];
-        choose.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-        [choose addTarget:self action:@selector(choose) forControlEvents:UIControlEventTouchUpInside];
-        [choose sizeToFit];
-        cell.accessoryView = choose;
+        NSArray<NSString *> *icons = @[@"doc", @"doc.on.clipboard", @"qrcode.viewfinder"];
+        NSArray<NSString *> *texts = @[_fileName ?: @"No file chosen", @"A ww:// link or JSON", @"QR code"];
+        NSArray<NSString *> *buttons = @[@"Choose File", @"Paste", @"Scan"];
+        SEL actions[] = {@selector(choose), @selector(paste), @selector(scan)};
+        cell.imageView.image = [UIImage systemImageNamed:icons[indexPath.row]];
+        cell.textLabel.text = texts[indexPath.row];
+        cell.textLabel.textColor = indexPath.row > 0 || _fileName ? UIColor.labelColor : UIColor.secondaryLabelColor;
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+        [button setTitle:buttons[indexPath.row] forState:UIControlStateNormal];
+        button.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+        [button addTarget:self action:actions[indexPath.row] forControlEvents:UIControlEventTouchUpInside];
+        [button sizeToFit];
+        cell.accessoryView = button;
         return cell;
     }
     if (indexPath.section == 2) {
@@ -518,22 +603,104 @@ static void SRPWWHighlight(UITextView *textView) {
     if (urls.firstObject != nil) [self loadFileAtURL:urls.firstObject];
 }
 
-- (void)loadFileAtURL:(NSURL *)url {
-    _fileName = url.lastPathComponent;
+- (void)paste {
+    NSString *text = UIPasteboard.generalPasteboard.string;
+    [self loadShareText:text ?: @"" source:@"Clipboard"];
+}
+
+- (void)scan {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Scan QR Code" message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Camera" style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) { [weakSelf scanWithCamera]; }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Photo" style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) { [weakSelf scanPhoto]; }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:2 inSection:0]]
+                                                         ?: self.view;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)scanWithCamera {
+    __weak typeof(self) weakSelf = self;
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!granted) {
+                [weakSelf showProblem:@"Camera access is off. Allow it in Settings → SRP VPN Connect, or scan the QR code from a photo."
+                               source:@"QR code"];
+                return;
+            }
+            SRPQRScannerViewController *scanner = [SRPQRScannerViewController new];
+            scanner.found = ^(NSString *text) { [weakSelf loadShareText:text source:@"QR code"]; };
+            UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:scanner];
+            navigation.modalPresentationStyle = UIModalPresentationFullScreen;
+            [weakSelf presentViewController:navigation animated:YES completion:nil];
+        });
+    }];
+}
+
+- (void)scanPhoto {
+    PHPickerConfiguration *configuration = [PHPickerConfiguration new];
+    configuration.filter = PHPickerFilter.imagesFilter;
+    configuration.selectionLimit = 1;
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:configuration];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    NSItemProvider *provider = results.firstObject.itemProvider;
+    if (![provider canLoadObjectOfClass:UIImage.class]) return;
+    __weak typeof(self) weakSelf = self;
+    [provider loadObjectOfClass:UIImage.class completionHandler:^(id<NSItemProviderReading> object, NSError *error) {
+        CGImageRef image = [object isKindOfClass:UIImage.class] ? ((UIImage *)object).CGImage : NULL;
+        NSString *text = image ? [SRPWaterWallNodeChain shareTextInQRImage:image] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (text == nil) [weakSelf showProblem:@"No QR code was found in the photo." source:@"Photo"];
+            else [weakSelf loadShareText:text source:@"QR code in a photo"];
+        });
+    }];
+}
+
+- (void)showProblem:(NSString *)problem source:(NSString *)source {
+    _fileName = source;
+    _document = nil;
+    _problem = problem;
+    _importButton.enabled = NO;
+    [self.tableView reloadData];
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, [@"Import blocked. " stringByAppendingString:_problem]);
+}
+
+- (void)loadShareText:(NSString *)text source:(NSString *)source {
+    NSString *problem = nil;
+    NSString *json = [SRPWaterWallNodeChain JSONFromShareText:text error:&problem];
+    [self loadJSON:json problem:problem source:source];
+}
+
+- (void)loadJSON:(NSString *)json problem:(NSString *)problem source:(NSString *)source {
+    _fileName = source;
     _document = nil;
     _problem = nil;
-    NSNumber *size = nil;
-    [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
-    NSData *data = size.longLongValue <= 1048576 ? [NSData dataWithContentsOfURL:url] : nil;
-    NSString *json = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
-    NSString *problem = size.longLongValue > 1048576 ? @"The file is larger than 1 MB." :
-                        data == nil ? @"The file could not be read." : json == nil ? @"The file is not UTF-8 text." : nil;
     // An invalid file leaves the profile as it is: nothing of it is imported
     if (problem == nil) _document = [SRPWaterWallNodeChain documentWithJSON:json error:&problem];
     _problem = _document == nil ? problem : nil;
     _importButton.enabled = _document != nil;
     [self.tableView reloadData];
     if (_problem != nil) UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, [@"Import blocked. " stringByAppendingString:_problem]);
+}
+
+- (void)loadFileAtURL:(NSURL *)url {
+    NSNumber *size = nil;
+    [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+    NSData *data = size.longLongValue <= 1048576 ? [NSData dataWithContentsOfURL:url] : nil;
+    NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+    NSString *problem = size.longLongValue > 1048576 ? @"The file is larger than 1 MB." :
+                        data == nil ? @"The file could not be read." : text == nil ? @"The file is not UTF-8 text." : nil;
+    // A file may hold the JSON itself or a ww:// link
+    NSString *json = problem == nil ? [SRPWaterWallNodeChain JSONFromShareText:text error:&problem] : nil;
+    [self loadJSON:json problem:problem source:url.lastPathComponent];
 }
 
 - (void)import {
