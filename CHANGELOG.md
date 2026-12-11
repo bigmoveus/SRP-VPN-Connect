@@ -4,7 +4,11 @@ All notable changes to SRP VPN Connect are recorded here. Every commit adds its 
 
 ## Unreleased
 
+### Added
+- WaterWall profiles may use `PreConnectClient`, which keeps open connections ready so that a new connection skips the TCP and TLS handshakes. It goes after the node that writes the destination (`VlessClient`, `VmessClient`, `TrojanClient`) and before the transport, for example `VlessClient` → `PreConnectClient` → `TlsClient` → `TcpConnector`; WaterWall refuses it elsewhere. The host test starts and stops such a chain.
+
 ### Changed
+- The app's WaterWall is the official 1.6.3 (it was 1.6.2) with the app's own changes for phones. 1.6.3 brings `PreConnectClient` and `PreConnectServer`, removes `UdpStatelessSocket` and the old `IpOverrider` format, turns `nodelay` on by default in `TcpListener`, and reworks how MUX, HalfDuplex, VMess and UDP lines open and close. The app keeps its own changes on top: the parent connection of MUX pauses its reads while a child cannot take data, KCP holds delivery while the next node is paused, and `VlessClient` ignores a pause or data that reach a line after it closed instead of stopping at a check, and with `verbose` it logs its requests and pauses.
 - The WaterWall documentation describes our server on the official 1.6.2 and the apps from build 52 and APK 1.2.0 (17): the installation steps download and check 1.6.2 (run again on the server on 4 December 2026), a short "Upgrading from 1.6.0" note says 1.6.2 reads 1.6.0's files as they are, and the Requirements page lists what ran again with 1.6.2 on both sides (the nine connection checks and one full-duplex transfer through each of the 58 chain kinds of the scenario matrix on the iPhone, and a VLESS + TLS profile on Android). The scenario pages still show the 1.6.0 results of 21 November 2026, and the pages say so.
 
 ### Fixed

@@ -28,7 +28,7 @@ static void closeDrainTimeout(wtimer_t *timer)
     }
     else
         LOGW("HttpClient: HTTP/2 upload drain timed out");
-    httpclientCarrierClose(ls->tunnel, ls->line, false);
+    httpclientCarrierClose(ls->tunnel, ls->line);
 }
 
 void httpclientCancelCloseDrain(httpclient_lstate_t *ls)
@@ -47,6 +47,11 @@ void httpclientApplicationFinish(tunnel_t *t, line_t *application)
 {
     httpclient_lstate_t *app_ls  = lineGetState(application, t);
     line_t              *carrier = app_ls->carrier_line;
+    if (carrier == NULL)
+    {
+        httpclientLinestateDestroy(app_ls);
+        return;
+    }
     httpclient_lstate_t *ls      = lineGetState(carrier, t);
     httpclient_tstate_t *ts      = tunnelGetState(t);
     lineRef(carrier);
@@ -54,18 +59,12 @@ void httpclientApplicationFinish(tunnel_t *t, line_t *application)
     ls->prev_finished    = true;
     httpclientLinestateDestroy(app_ls);
 
-    if (atomicLoadRelaxed(&ts->stopping) || ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(carrier))))
-    {
-        httpclientCarrierClose(t, carrier, false);
-        lineUnref(carrier);
-        return;
-    }
     assert(ts->close_drain_timeout_ms > 0);
     ls->close_drain_deadline_ms = getHRTimeUs() / 1000 + ts->close_drain_timeout_ms;
     ls->close_drain_timer =
         wtimerAdd(getWorkerLoop(lineGetWID(carrier)), closeDrainTimeout, ts->close_drain_timeout_ms, 1);
     if (ls->close_drain_timer == NULL)
-        httpclientCarrierClose(t, carrier, false);
+        httpclientCarrierClose(t, carrier);
     else
     {
         weventSetUserData(ls->close_drain_timer, ls);
@@ -98,8 +97,6 @@ void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
         goto waiting;
     if (! httpclientTransportFlushPendingUp(t, l, ls))
         goto close;
-    if (! lineIsAlive(l))
-        goto done;
 
     if (! ls->fin_sent)
     {
@@ -114,8 +111,6 @@ void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
         else if (! ts->websocket_enabled && ! httpclientTransportSendHttp1FinalChunk(t, l))
             goto close;
     }
-    if (! lineIsAlive(l))
-        goto done;
     if (ls->runtime_proto == kHttpClientRuntimeHttp2)
     {
         if (! ls->h2_end_stream_emitted)
@@ -129,7 +124,7 @@ void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
     }
 close:
     if (lineIsAlive(l))
-        httpclientCarrierClose(t, l, false);
+        httpclientCarrierClose(t, l);
     goto done;
 waiting:
     ls->close_driving = false;

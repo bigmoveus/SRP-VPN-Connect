@@ -2,18 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void packetstostreamDeleteTimer(wtimer_t **timer)
-{
-    if (*timer == NULL)
-    {
-        return;
-    }
-
-    weventSetUserData(*timer, NULL);
-    wtimerDelete(*timer);
-    *timer = NULL;
-}
-
 /*
  * A finalized packet chain has exactly one persistent packet line per worker.
  * Startup rollback can reach the lifecycle surface before finalization, in
@@ -54,20 +42,17 @@ static void packetstostreamCloseWorkerOutputLine(tunnel_t *t, line_t *packet_lin
 {
     line_t *stream_line = ls->line;
 
-    ls->recreate_scheduled = false;
+    ls->recreation_queued = false;
     packetstostreamResetOutputLineState(t, packet_line, ls);
 
-    if (stream_line == NULL || ! lineIsAlive(stream_line))
+    if (stream_line == NULL)
     {
         return;
     }
 
     lineRef(stream_line);
     tunnelNextUpStreamFinish(t, stream_line);
-    if (lineIsAlive(stream_line))
-    {
-        lineDestroy(stream_line);
-    }
+    lineDestroy(stream_line);
     lineUnref(stream_line);
 }
 
@@ -78,14 +63,21 @@ void packetstostreamTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifec
 
     packetstostream_tstate_t *ts = tunnelGetState(t);
 
+    line_t *packet_line = packetstostreamGetWorkerPacketLineForStop(t, wid);
+    if (packet_line != NULL)
+    {
+        packetstostream_lstate_t *ls = lineGetState(packet_line, t);
+        discard                   wloopDeferCancel(getWorkerLoop(wid), &ls->recreate_retry);
+    }
+
     if (ts->worker_timers != NULL)
     {
-        packetstostreamDeleteTimer(&ts->worker_timers[wid]);
+        wtimerDeleteAndClear(&ts->worker_timers[wid]);
     }
 
     if (ts->worker_timeout_timers != NULL)
     {
-        packetstostreamDeleteTimer(&ts->worker_timeout_timers[wid]);
+        wtimerDeleteAndClear(&ts->worker_timeout_timers[wid]);
     }
 }
 

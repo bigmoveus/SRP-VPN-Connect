@@ -12,7 +12,8 @@ static void trojanserverCloseLine(tunnel_t *t, line_t *l, trojanserver_close_ori
 
     if (ls->line_kind == kTrojanServerLineKindUdpRemote)
     {
-        trojanserverCloseUdpRemoteLineInternal(t, l, origin != kTrojanServerCloseFromNext);
+        assert(origin != kTrojanServerCloseFromPrev);
+        trojanserverCloseUdpRemoteLineInternal(t, l, origin == kTrojanServerCloseInternal);
         return;
     }
 
@@ -26,6 +27,7 @@ static void trojanserverCloseLine(tunnel_t *t, line_t *l, trojanserver_close_ori
     bool      close_prev = origin != kTrojanServerCloseFromPrev;
     bool      use_target = ls->branch == kTrojanServerBranchFallback;
     tunnel_t *target     = use_target ? trojanserverSelectedUpstream(t, ls) : NULL;
+    assert(origin != kTrojanServerCloseFromNext || has_peer);
     assert(! use_target || target != NULL);
 
     if (origin == kTrojanServerCloseFromPrev && use_target)
@@ -40,7 +42,8 @@ static void trojanserverCloseLine(tunnel_t *t, line_t *l, trojanserver_close_ori
     trojanserverCloseUdpRemoteLines(t, ls);
     trojanserverLinestateDestroy(ls);
 
-    if (close_next && LIKELY(lineIsAlive(l)))
+    /* TCP and fallback have no UDP remotes to notify during cleanup. */
+    if (close_next)
     {
         if (use_target)
         {
@@ -83,11 +86,7 @@ void trojanserverTunnelstateDestroy(trojanserver_tstate_t *ts)
         ts->user_controller_tunnel = NULL;
     }
 
-    ts->user_controller_node.instance = NULL;
-    memoryFree(ts->user_controller_node.name);
-    memoryFree(ts->user_controller_node.type);
-    memoryFree(ts->user_controller_node.next);
-    memoryZero(&ts->user_controller_node, sizeof(ts->user_controller_node));
+    nodeClearChild(&ts->user_controller_node);
 
     for (uint32_t i = 0; i < ts->user_count; ++i)
     {

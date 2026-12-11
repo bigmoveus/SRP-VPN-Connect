@@ -4,13 +4,14 @@
 
 bool vlessclientAssociationAlive(tunnel_t *t, line_t *next_line, line_t *prev_line)
 {
-    /* A nested TCP exchange can retire our state while the line stays alive. */
-    if (! lineIsAlive(next_line) || ! lineIsAlive(prev_line) || ! tunnelIsActiveForLine(t, next_line))
+    if (! lineIsAlive(next_line))
         return false;
-    vlessclient_lstate_t *ls      = lineGetState(next_line, t);
-    vlessclient_lstate_t *prev_ls = lineGetState(prev_line, t);
-    return ls->phase != kVlessClientPhaseClosed && prev_ls->phase != kVlessClientPhaseClosed &&
-           (next_line == prev_line || (ls->application_line == prev_line && prev_ls->carrier_line == next_line));
+    /* Closing either UDP side synchronously destroys the owned carrier. */
+    if (next_line != prev_line)
+        return true;
+    /* A nested TCP exchange can bypass us after clearing the live line's slot. */
+    const vlessclient_lstate_t *ls = lineGetState(next_line, t);
+    return ls->phase != kVlessClientPhaseClosed;
 }
 
 void vlessclientTryBypass(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
@@ -26,8 +27,7 @@ void vlessclientTryBypass(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
 void vlessclientSendDueRequest(tunnel_t *t, line_t *l)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVlessClientPhaseClosed || ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) ||
-        ls->carrier_paused || ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
+    if (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) || ls->carrier_paused)
         return;
     /* Encoding consumes no caller input and performs its sole callback last. */
     if (UNLIKELY(! vlessclientSendInitialRequest(t, l, ls, NULL)))
@@ -56,7 +56,7 @@ void vlessclientStartNext(tunnel_t *t, line_t *l, line_t *application)
     {
         vlessclient_lstate_t *ls   = lineGetState(l, t);
         wloop_t              *loop = getWorkerLoop(lineGetWID(l));
-        if (! ls->request_sent && wloopNormalDispatchAllowed(loop))
+        if (! ls->request_sent)
         {
             vlessclient_tstate_t *ts = tunnelGetState(t);
             firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
@@ -123,7 +123,7 @@ void vlessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
     lineRef(l);
     lineRef(application);
     tunnelPrevDownStreamResume(t, application);
-    if (vlessclientAssociationAlive(t, l, application))
+    if (lineIsAlive(l))
         vlessclientSendDueRequest(t, l);
     lineUnref(application);
     lineUnref(l);

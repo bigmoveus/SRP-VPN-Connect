@@ -2,15 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void localAsyncCloseLineUpStream(tunnel_t *t, line_t *l)
-{
-    halfduplexserver_lstate_t *ls = lineGetState(l, t);
-
-    assert(ls->upload_line != NULL || ls->download_line != NULL);
-    halfduplexserverLinestateDestroy(ls);
-    tunnelPrevDownStreamFinish(t, l);
-}
-
 void halfduplexserverAbortDirectTransportPair(tunnel_t *t, line_t *current_line, bool current_is_download)
 {
     halfduplexserver_lstate_t *current_ls = lineGetState(current_line, t);
@@ -29,51 +20,21 @@ void halfduplexserverAbortDirectTransportPair(tunnel_t *t, line_t *current_line,
     if (sibling_line != NULL)
     {
         lineRef(sibling_line);
-        halfduplexserver_lstate_t *sibling_ls = lineGetState(sibling_line, sibling_tunnel);
-        sibling_ls->main_line                 = NULL;
-        if (current_is_download)
-        {
-            sibling_ls->download_line   = NULL;
-            sibling_ls->download_tunnel = NULL;
-        }
-        else
-        {
-            sibling_ls->upload_line   = NULL;
-            sibling_ls->upload_tunnel = NULL;
-        }
+        halfduplexserverDetachTransport(sibling_tunnel, sibling_line);
     }
 
     /* No direct-pair state may be read after the first cross-line callback. */
     halfduplexserverLinestateDestroy(current_ls);
 
-    if (main_line != NULL && lineIsAlive(main_line))
+    if (main_line != NULL)
     {
         tunnelNextUpStreamFinish(owner, main_line);
-        if (lineIsAlive(main_line))
-        {
-            lineDestroy(main_line);
-        }
-    }
-
-    if (sibling_line != NULL && lineIsAlive(sibling_line))
-    {
-        const line_task_submit_result_e result =
-            lineScheduleTask(sibling_line, localAsyncCloseLineUpStream, sibling_tunnel, NULL);
-        if (result == kLineTaskSubmitRejectedSettled)
-        {
-            if (lineIsAlive(sibling_line))
-            {
-                localAsyncCloseLineUpStream(sibling_tunnel, sibling_line);
-            }
-        }
-        else
-        {
-            assert(result == kLineTaskSubmitAcceptedAsync);
-        }
+        lineDestroy(main_line);
     }
 
     if (sibling_line != NULL)
     {
+        halfduplexserverScheduleTransportFinish(sibling_tunnel, sibling_line, false);
         lineUnref(sibling_line);
     }
     if (main_line != NULL)
@@ -123,7 +84,7 @@ void halfduplexserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
     }
     break;
 
-    case kCsDownloadFinishPending:
+    case kCsTransportFinishPending:
         halfduplexserverLinestateDestroy(ls);
         break;
 
@@ -162,7 +123,7 @@ void halfduplexserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
         service->source_paused              = false;
         halfduplexserverBeginServiceClose(owner, main, 0);
         halfduplexserverLinestateDestroy(ls);
-        halfduplexserverPumpClose(owner, main);
+        halfduplexserverStartUploadCloseDrain(owner, main);
     }
     break;
 

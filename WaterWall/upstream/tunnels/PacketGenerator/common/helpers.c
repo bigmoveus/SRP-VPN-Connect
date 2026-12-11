@@ -380,7 +380,7 @@ void packetgeneratorStopWorker(packetgenerator_worker_state_t *slot)
 
 static void packetgeneratorReportInitialTimerFailure(packetgenerator_worker_state_t *slot)
 {
-    if (UNLIKELY(! wloopNormalDispatchAllowed(getWorkerLoop(slot->wid))))
+    if (UNLIKELY(wloopIsQuiescing(getWorkerLoop(slot->wid))))
     {
         return;
     }
@@ -393,7 +393,7 @@ static void packetgeneratorReportInitialTimerFailure(packetgenerator_worker_stat
 
 static void packetgeneratorReportTimerRearmFailure(packetgenerator_worker_state_t *slot)
 {
-    if (UNLIKELY(! wloopNormalDispatchAllowed(getWorkerLoop(slot->wid))))
+    if (UNLIKELY(wloopIsQuiescing(getWorkerLoop(slot->wid))))
     {
         return;
     }
@@ -406,12 +406,7 @@ static void packetgeneratorReportTimerRearmFailure(packetgenerator_worker_state_
 
 static bool packetgeneratorArmWorkerTimer(packetgenerator_worker_state_t *slot, uint32_t delay_ms)
 {
-    assert(delay_ms > 0);
-
-    if (slot->stopped)
-    {
-        return false;
-    }
+    assert(delay_ms > 0 && ! slot->stopped);
 
     if (slot->timer == NULL)
     {
@@ -442,7 +437,6 @@ typedef enum
 {
     kPacketGeneratorDeadlineReady,            // the deadline has passed, send now
     kPacketGeneratorDeadlineWaiting,          // the timer will resume this worker
-    kPacketGeneratorDeadlineStopped,          // downstream closed, never send again
     kPacketGeneratorDeadlineShutdownRequested // the timer failed, stop sending
 } packetgenerator_deadline_result_t;
 
@@ -452,11 +446,6 @@ static packetgenerator_deadline_result_t packetgeneratorWaitUntilDeadline(packet
     packetgenerator_tstate_t *state      = tunnelGetState(slot->tunnel);
     const uint64_t            now_ms     = packetgeneratorNowMs();
     const uint64_t         elapsed_ms = (now_ms >= state->schedule_start_ms) ? (now_ms - state->schedule_start_ms) : 0;
-
-    if (slot->stopped)
-    {
-        return kPacketGeneratorDeadlineStopped;
-    }
 
     if (deadline_ms <= elapsed_ms)
     {
@@ -473,10 +462,6 @@ static packetgenerator_deadline_result_t packetgeneratorWaitUntilDeadline(packet
      */
     if (! packetgeneratorArmWorkerTimer(slot, (remaining_ms == 0U) ? 1U : remaining_ms))
     {
-        if (slot->stopped)
-        {
-            return kPacketGeneratorDeadlineStopped;
-        }
         return kPacketGeneratorDeadlineShutdownRequested;
     }
 
@@ -519,10 +504,6 @@ static void packetgeneratorSendReadyPackets(packetgenerator_worker_state_t *slot
         }
 
         slot->next_packet_index = current_index + 1U;
-        if (slot->stopped)
-        {
-            return;
-        }
     }
 
     if (slot->stopped)

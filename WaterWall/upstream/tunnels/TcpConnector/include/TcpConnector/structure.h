@@ -38,6 +38,7 @@ typedef struct tcpconnector_tstate_s
     bool            option_tcp_no_delay;  // apply TCP no delay option on sockets
     bool            option_tcp_fast_open; // apply TCP fast open option on sockets
     bool            linger_on_normal_close;
+    uint64_t        linger_max_discard_bytes;
     int             domain_strategy;      // prefer ipv4 or ipv6
     int             fwmark;               // firewall mark on linux (beta)
     int             send_buffer_size;     // optional socket SO_SNDBUF size
@@ -153,7 +154,7 @@ bool tcpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, 
 
 void                tcpconnectorLinestateInitialize(tcpconnector_lstate_t *ls);
 void                tcpconnectorLinestateDestroy(tcpconnector_lstate_t *ls);
-local_idle_table_t *tcpconnectorGetWorkerIdleTable(tcpconnector_tstate_t *ts);
+local_idle_table_t *tcpconnectorTryEnsureLineIdleTable(tcpconnector_tstate_t *ts, line_t *l);
 local_idle_table_t *tcpconnectorGetLineIdleTable(tcpconnector_tstate_t *ts, line_t *l);
 
 bool tcpconnectorApplyFreeBindRandomDestIp(address_context_t *dest_ctx, uint64_t outbound_ip_range);

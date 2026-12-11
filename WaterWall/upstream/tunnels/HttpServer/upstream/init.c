@@ -2,14 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void closeOrDestroyLine(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
-{
-    if (lineIsAlive(l))
-    {
-        httpserverTransportCloseBothDirections(t, l, ls);
-    }
-}
-
 void httpserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
@@ -46,24 +38,30 @@ void httpserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
 
     lineRef(l);
 
+    if (ts->version_mode != kHttpServerVersionModeHttp1)
+    {
+        /* Next Init precedes protocol detection. Select independent lifetimes
+         * now, including HTTP/1 accepted by a version=both configuration. */
+        ls->line_role = kHttpServerLineWire;
+        if (ts->version_mode == kHttpServerVersionModeHttp2 && ! httpserverTransportPrepareHttp2Session(t, l, ls))
+        {
+            httpserverWireClose(t, l, true);
+            lineUnref(l);
+            return;
+        }
+        discard httpserverServiceStart(t, l);
+        lineUnref(l);
+        return;
+    }
+
     if (! lineCallWithRef(l, tunnelNextUpStreamInit, t))
     {
         lineUnref(l);
         return;
     }
 
-    if (! tunnelIsActiveForLine(t, l) || ls->line == NULL)
+    if (ls->line == NULL)
     {
-        lineUnref(l);
-        return;
-    }
-
-    if (ts->version_mode == kHttpServerVersionModeHttp2)
-    {
-        if (! httpserverTransportPrepareHttp2Session(t, l, ls))
-        {
-            closeOrDestroyLine(t, l, ls);
-        }
         lineUnref(l);
         return;
     }

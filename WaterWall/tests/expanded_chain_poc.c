@@ -92,6 +92,19 @@ int main(void) {
       "\"next\":\"out\"},"
       "{\"name\":\"out\",\"type\":\"TcpConnector\",\"settings\":{\"address\":"
       "\"127.0.0.1\",\"port\":9}}]}";
+  // WaterWall 1.6.3: a pool of open TLS carriers after the per-line VLESS header
+  static const char vless_preconnect[] =
+      "{\"name\":\"vless-preconnect\",\"nodes\":["
+      "{\"name\":\"ne\",\"type\":\"NEPacketDevice\",\"settings\":{},\"next\":\"ptc\"},"
+      "{\"name\":\"ptc\",\"type\":\"PacketsToConnection\",\"settings\":{},\"next\":\"vless\"},"
+      "{\"name\":\"vless\",\"type\":\"VlessClient\",\"settings\":{"
+      "\"uuid\":\"00112233-4455-6677-8899-aabbccddeeff\",\"address\":\"dest_context->address\","
+      "\"port\":\"dest_context->port\"},\"next\":\"pool\"},"
+      "{\"name\":\"pool\",\"type\":\"PreConnectClient\",\"settings\":{\"minimum-unused\":2,"
+      "\"unused-timeout-ms\":30000},\"next\":\"tls\"},"
+      "{\"name\":\"tls\",\"type\":\"TlsClient\",\"settings\":{\"sni\":\"localhost\",\"verify\":false},"
+      "\"next\":\"out\"},"
+      "{\"name\":\"out\",\"type\":\"TcpConnector\",\"settings\":{\"address\":\"127.0.0.1\",\"port\":9}}]}";
   static const char trojan[] =
       "{\"name\":\"trojan\",\"nodes\":["
       "{\"name\":\"ne\",\"type\":\"NEPacketDevice\",\"settings\":{},\"next\":"
@@ -336,5 +349,6 @@ int main(void) {
   checkChain("Helper nodes", helpers);
   checkChain("VLESS KCP with junk datagrams", kcp_junk);
   checkChain("Connections into WireGuard", connections_wireguard);
+  checkChain("VLESS PreConnect TLS", vless_preconnect);
   return 0;
 }

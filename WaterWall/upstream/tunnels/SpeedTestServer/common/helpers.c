@@ -261,7 +261,9 @@ bool speedtestserverVerifyPattern(const uint8_t *ptr, uint32_t len, uint32_t str
 
 static bool speedtestserverSendFrame(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    return lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf);
+    speedtestserver_lstate_t *ls = lineGetState(l, t);
+    /* Recheck the retained receive-parser identity after the reentrant send. */
+    return lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf) && ls->recv_stream != NULL;
 }
 
 static bool speedtestserverReadHelloPayload(speedtestserver_lstate_t *ls, const speedtestserver_frame_t *frame)
@@ -373,7 +375,7 @@ void speedtestserverScheduleSend(tunnel_t *t, line_t *l, speedtestserver_lstate_
 
 void speedtestserverScheduleReport(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls)
 {
-    if (ls->report_scheduled || ls->closing)
+    if (ls->recv_stream == NULL || ls->report_scheduled || ls->closing)
     {
         return;
     }
@@ -551,10 +553,7 @@ void speedtestserverSendTask(tunnel_t *t, line_t *l)
         }
     }
 
-    if (! ls->send_paused && ! ls->sender_finished)
-    {
-        speedtestserverScheduleSend(t, l, ls);
-    }
+    speedtestserverScheduleSend(t, l, ls);
 }
 
 static void speedtestserverLogInterval(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls, bool final)
@@ -632,6 +631,11 @@ void speedtestserverReportTask(tunnel_t *t, line_t *l)
 {
     speedtestserver_lstate_t *ls = lineGetState(l, t);
 
+    /* A live task target alone does not prove that this report is still pending. */
+    if (! ls->report_scheduled)
+    {
+        return;
+    }
     ls->report_scheduled = false;
     if (ls->closing)
     {
@@ -845,7 +849,7 @@ static void speedtestserverHandleFrame(tunnel_t *t, line_t *l, const speedtestse
     }
 }
 
-static bool speedtestserverProcessFrameBuffer(tunnel_t *t, line_t *l, sbuf_t *frame_buf)
+static void speedtestserverProcessFrameBuffer(tunnel_t *t, line_t *l, sbuf_t *frame_buf)
 {
     speedtestserver_frame_t frame;
 
@@ -858,23 +862,19 @@ static bool speedtestserverProcessFrameBuffer(tunnel_t *t, line_t *l, sbuf_t *fr
         if (header_valid && speedtestserverShouldIgnoreDuplicateUdpEnd(t, l, &frame))
         {
             lineReuseBuffer(l, frame_buf);
-            bool alive = lineIsAlive(l);
             lineUnref(l);
-            return alive;
+            return;
         }
 
         lineReuseBuffer(l, frame_buf);
         speedtestserverFailLine(t, l, "received an invalid speed-test frame");
-        bool alive = lineIsAlive(l);
         lineUnref(l);
-        return alive;
+        return;
     }
 
     speedtestserverHandleFrame(t, l, &frame);
     lineReuseBuffer(l, frame_buf);
-    bool alive = lineIsAlive(l);
     lineUnref(l);
-    return alive;
 }
 
 static void speedtestserverBoundReceiveStorage(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls)
@@ -898,7 +898,7 @@ void speedtestserverProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (ls->mode == kSpeedTestServerModeUdp)
     {
         buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-        discard speedtestserverProcessFrameBuffer(t, l, buf);
+        speedtestserverProcessFrameBuffer(t, l, buf);
         return;
     }
 
@@ -909,7 +909,7 @@ void speedtestserverProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (speedtestserverReadHeader(sbufGetRawPtr(buf), sbufGetLength(buf), &probe) &&
             ((probe.flags & kSpeedTestServerFlagUdp) != 0))
         {
-            discard speedtestserverProcessFrameBuffer(t, l, buf);
+            speedtestserverProcessFrameBuffer(t, l, buf);
             return;
         }
     }
@@ -963,7 +963,7 @@ void speedtestserverProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf)
         }
         const bool alive = lineIsAlive(l);
         lineUnref(l);
-        // Finish destroys this state, and a node before this one may keep the line alive to deliver queued data.
+        // Preserve the receive-parser check as well as exact line survival after frame dispatch.
         if (! alive || ls->recv_stream == NULL)
         {
             return;
@@ -986,16 +986,10 @@ static void speedtestserverAddStats(speedtestserver_stats_t *dst, const speedtes
     }
 }
 
-static void speedtestserverCloseLineInternal(tunnel_t *t, line_t *l, bool count_complete, bool already_closing)
+static void speedtestserverCloseLine(tunnel_t *t, line_t *l, bool count_complete)
 {
     speedtestserver_tstate_t *state = tunnelGetState(t);
     speedtestserver_lstate_t *ls    = lineGetState(l, t);
-
-    if (! already_closing && ls->closing)
-    {
-        return;
-    }
-    ls->closing = true;
 
     mutexLock(&state->aggregate_mutex);
     speedtestserverAddStats(&state->aggregate_sender, &ls->sender);
@@ -1025,11 +1019,6 @@ static void speedtestserverCloseLineInternal(tunnel_t *t, line_t *l, bool count_
     speedtestserverLinestateDestroy(ls);
     tunnelPrevDownStreamFinish(t, l);
     lineUnref(l);
-}
-
-static void speedtestserverCloseLine(tunnel_t *t, line_t *l, bool count_complete)
-{
-    speedtestserverCloseLineInternal(t, l, count_complete, false);
 }
 
 void speedtestserverMaybeComplete(tunnel_t *t, line_t *l)
@@ -1083,5 +1072,5 @@ void speedtestserverFailLine(tunnel_t *t, line_t *l, const char *reason)
         return;
     }
 
-    speedtestserverCloseLineInternal(t, l, false, true);
+    speedtestserverCloseLine(t, l, false);
 }

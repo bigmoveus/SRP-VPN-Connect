@@ -42,12 +42,14 @@ void httpclientLinestateInitialize(httpclient_lstate_t *ls, tunnel_t *t, line_t 
     bufferqueueAttachBudget(&ls->pending_up, &ls->pending_up_budget);
     httpReceiveInit(&ls->receive);
     h2DataInit(&ls->h2_data, lineGetBufferPool(l), kHttpClientHttp2DataBytes);
+    list_init(&ls->split_close_node);
 }
 
 void httpclientLinestateDestroy(httpclient_lstate_t *ls)
 {
     httpclientCancelCloseDrain(ls);
-    httpclientCarrierUnlink(ls);
+    httpclientOwnedLineUnlink(ls);
+    list_del_init(&ls->split_close_node);
     if (ls->session != NULL)
     {
         nghttp2_session_del(ls->session);
@@ -61,7 +63,7 @@ void httpclientLinestateDestroy(httpclient_lstate_t *ls)
     bufferbudgetAssertEmpty(&ls->pending_up_budget);
     contextqueueDestroy(&ls->events_down);
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 bool httpclientQueuePendingUp(line_t *l, httpclient_lstate_t *ls, sbuf_t *buf)

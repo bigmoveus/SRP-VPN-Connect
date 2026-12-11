@@ -399,6 +399,7 @@ static bool initializeNghttp2State(httpserver_tstate_t *ts)
         LOGF("HttpServer: nghttp2_session_callbacks_new failed");
         return false;
     }
+    httpserverTransportInitializeHttp2Callbacks(ts->cbs);
 
     if (nghttp2_option_new(&ts->ngoptions) != 0)
     {
@@ -468,6 +469,11 @@ tunnel_t *httpserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    if (ts->h1_transport_mode == kHttpServerH1TransportSplit || ts->version_mode != kHttpServerVersionModeHttp1)
+    {
+        httpserverSplitInitWorkers(ts);
+        t->onWorkerStop = httpserverSplitWorkerStop;
+    }
     if (ts->h1_transport_mode == kHttpServerH1TransportSplit)
     {
         tunnel_t *pipe_tunnel = pipetunnelCreate(t);

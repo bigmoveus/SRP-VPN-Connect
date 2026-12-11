@@ -9,6 +9,7 @@
 
 #include "http2_def.h"
 #include "http_def.h"
+#include "internal_types/list.h"
 #include "nghttp2/nghttp2.h"
 
 #define i_type hmap_httpserver_split_t      // NOLINT
@@ -44,6 +45,15 @@ typedef enum httpserver_h1_transport_mode_e
     kHttpServerH1TransportSplit  = 1
 } httpserver_h1_transport_mode_t;
 
+/* A capable server selects its lifetime geometry before next Init. Protocol
+ * storage stays on the borrowed wire; its owned service is only an association. */
+typedef enum httpserver_line_role_e
+{
+    kHttpServerLineDirect,
+    kHttpServerLineWire,
+    kHttpServerLineService
+} httpserver_line_role_t;
+
 typedef enum httpserver_split_role_e
 {
     kHttpServerSplitRoleNone     = 0,
@@ -61,10 +71,29 @@ typedef enum httpserver_split_placement_e
     kHttpServerSplitPlacementPath   = 3
 } httpserver_split_placement_t;
 
+typedef enum httpserver_split_close_e
+{
+    kHttpServerSplitCloseNone,
+    kHttpServerSplitCloseFinish,
+    kHttpServerSplitCloseResponse
+} httpserver_split_close_t;
+
+typedef struct httpserver_split_worker_s
+{
+    struct list_head main_lines;
+    struct list_head pending_close;
+    wloop_deferred_t close_deferred;
+    bool             stopping;
+} httpserver_split_worker_t;
+
 typedef struct httpserver_lstate_s
 {
     tunnel_t *tunnel;
     line_t   *line;
+
+    httpserver_line_role_t line_role;
+    line_t                *service_line;
+    line_t                *wire_line;
 
     nghttp2_session *session;
     wtimer_t        *close_drain_timer;
@@ -101,6 +130,8 @@ typedef struct httpserver_lstate_s
     line_t                 *split_download_line;
     buffer_queue_t          split_pending_up;
     hash_t                  split_hash;
+    struct list_head         split_entry;
+    httpserver_split_close_t split_close;
 
     bool h1_headers_parsed : 1;
     bool h1_request_finished : 1;
@@ -171,6 +202,8 @@ typedef struct httpserver_tstate_s
     wmutex_t                split_download_map_mutex;
     hmap_httpserver_split_t split_upload_map;
     hmap_httpserver_split_t split_download_map;
+    httpserver_split_worker_t *split_workers;
+    wid_t                      split_worker_count;
 
     httpserver_version_mode_t      version_mode;
     httpserver_h1_transport_mode_t h1_transport_mode;
@@ -238,6 +271,8 @@ bool httpserverTransportSendWebSocketData(tunnel_t *t, line_t *l, httpserver_lst
 bool httpserverTransportSendWebSocketClose(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportDrainWebSocketUp(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 
+/* Configure once during construction, before workers can create sessions from this shared table. */
+void httpserverTransportInitializeHttp2Callbacks(nghttp2_session_callbacks *callbacks);
 bool httpserverTransportPrepareHttp2Session(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportEnsureHttp2Session(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportSubmitHttp2ResponseHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, bool end_stream);
@@ -263,12 +298,28 @@ bool httpserverCloseDrainAllowed(httpserver_lstate_t *ls);
 bool httpserverArmCloseDrain(httpserver_lstate_t *ls);
 void httpserverCancelCloseDrain(httpserver_lstate_t *ls);
 
+/* Independent HTTP/2-capable wire/service lifetimes. */
+bool httpserverServiceStart(tunnel_t *t, line_t *wire);
+void httpserverServiceFinish(tunnel_t *t, line_t *service);
+void httpserverServiceClose(tunnel_t *t, line_t *service, bool notify_next);
+void httpserverWireClose(tunnel_t *t, line_t *wire, bool notify_prev);
+void httpserverFinishResponse(tunnel_t *t, line_t *wire);
+void httpserverResumeInput(tunnel_t *t, line_t *wire);
+void httpserverQueueClose(tunnel_t *t, line_t *line, httpserver_split_close_t how);
+
+/* The caller retains its wire across callbacks and rechecks its exact slot. */
+line_t *httpserverUpstreamTargetLine(httpserver_lstate_t *ls, line_t *fallback);
+
 bool httpserverSplitIsEnabled(tunnel_t *t);
+void httpserverSplitInitWorkers(httpserver_tstate_t *ts);
+void httpserverSplitDestroyWorkers(httpserver_tstate_t *ts);
+void httpserverSplitWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void httpserverSplitUpStreamInit(tunnel_t *t, line_t *l);
 void httpserverSplitUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void httpserverSplitUpStreamFinish(tunnel_t *t, line_t *l);
 void httpserverSplitDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void httpserverSplitDownStreamFinish(tunnel_t *t, line_t *l);
+void httpserverSplitFinishRequest(tunnel_t *t, line_t *main);
 
 static inline uint64_t httpserverSplitWaitingLimit(line_t *line)
 {

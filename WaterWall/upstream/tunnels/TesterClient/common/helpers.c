@@ -487,6 +487,7 @@ void testerclientFail(tunnel_t *t, line_t *l, const char *reason)
 
     if (! requestProgramShutdown(1))
     {
+        LOGF("TesterClient: worker %u failed: %s; orderly shutdown unavailable", (unsigned int) lineGetWID(l), reason);
         abortProgramNow(1);
     }
 }
@@ -511,6 +512,7 @@ void testerclientFailOwnedLine(tunnel_t *t, line_t *l, const char *reason, bool 
     testerclient_lstate_t       *ls   = lineGetState(l, t);
 
     assert(! ts->packet_mode);
+    assert(slot->line == l);
 
     // lineDestroy() below can drop the last reference. A line reference keeps
     // the allocation readable long enough for the verdict helper to still name
@@ -519,24 +521,18 @@ void testerclientFailOwnedLine(tunnel_t *t, line_t *l, const char *reason, bool 
 
     // Detach before destroying: the completion sweep schedules close tasks
     // straight off this slot, and it must not find a line that is about to die.
-    if (slot->line == l)
-    {
-        slot->line = NULL;
-    }
+    slot->line            = NULL;
     slot->close_scheduled = true;
     slot->closed          = true;
 
     testerclientLinestateDestroy(ls);
 
-    if (send_upstream_finish && lineIsAlive(l))
+    if (send_upstream_finish)
     {
         tunnelNextUpStreamFinish(t, l);
     }
 
-    if (lineIsAlive(l))
-    {
-        lineDestroy(l);
-    }
+    lineDestroy(l);
 
     testerclientFail(t, l, reason);
 
@@ -860,7 +856,7 @@ static void testerclientScheduleCompletedStreamCloseOnWorker(void *worker, void 
     discard arg2;
     discard arg3;
 
-    if (slot->line != NULL && slot->completed && ! slot->close_scheduled && ! slot->closed)
+    if (slot->line != NULL && slot->completed && ! slot->close_scheduled)
     {
         slot->close_scheduled = true;
         const line_task_submit_result_e result =
@@ -893,6 +889,8 @@ static void testerclientScheduleCompletedStreamClose(tunnel_t *t)
             LOGE("TesterClient: failed to schedule completed-line inspection on worker %u", (unsigned int) wi);
             if (! requestProgramShutdown(1))
             {
+                LOGF("TesterClient: failed to schedule completed-line inspection on worker %u; orderly shutdown unavailable",
+                     (unsigned int) wi);
                 abortProgramNow(1);
             }
             return;
@@ -913,6 +911,7 @@ static void testerclientRequestSuccessfulShutdown(tunnel_chain_t *tc)
 
     if (! requestProgramShutdown(0))
     {
+        LOGF("TesterClient: all worker lines completed successfully, but orderly shutdown unavailable");
         abortProgramNow(1);
     }
 }
@@ -937,15 +936,12 @@ void testerclientCloseCompletedOwnedLine(tunnel_t *t, line_t *l, bool send_upstr
 
     testerclientLinestateDestroy(ls);
 
-    if (send_upstream_finish && lineIsAlive(l))
+    if (send_upstream_finish)
     {
         tunnelNextUpStreamFinish(t, l);
     }
 
-    if (lineIsAlive(l))
-    {
-        lineDestroy(l);
-    }
+    lineDestroy(l);
 
     unsigned int closed = (unsigned int) atomicIncRelaxed(&ts->closed_workers) + 1U;
     if (closed == (unsigned int) tc->workers_count)
@@ -962,10 +958,7 @@ void testerclientCloseCompletedStreamTask(tunnel_t *t, line_t *l)
     testerclient_worker_state_t *slot = &ts->workers[lineGetWID(l)];
     testerclient_lstate_t       *ls   = lineGetState(l, t);
 
-    if (slot->closed)
-    {
-        return;
-    }
+    assert(slot->line == l && ! slot->closed);
 
     if (! ls->response_complete)
     {

@@ -1067,28 +1067,27 @@ bool httpclientTransportSendHttp1RequestHeaders(tunnel_t *t, line_t *l, bool upg
         return false;
     }
 
-    /* A synchronous 101 must wait until the whole opening request has left this
-     * stack before raw input drains and the line state can retire. */
-    if (custom_upgrade)
-    {
-        ls->h1_write_in_progress = true;
-    }
+    /* Init/Est and header output may synchronously admit body input. Keep it
+     * behind the complete opening header, including a synchronous 101 handoff. */
+    const bool startup_in_progress = ls->startup_in_progress;
+    ls->startup_in_progress        = true;
+    ls->h1_write_in_progress       = true;
     bool ok = sendBytesUp(t, l, header_buf, (uint32_t) offset);
     memoryFree(split_path);
     memoryFree(header_buf);
-    if (ok && custom_upgrade)
-    {
-        ls->h1_write_in_progress = false;
-        if (ls->runtime_proto == kHttpClientRuntimeUpgradedRaw)
-        {
-            return httpclientTransportFinishCustomUpgrade(t, l, ls);
-        }
-        if (ls->h1_headers_parsed)
-        {
-            return httpclientTransportFlushPendingUp(t, l, ls);
-        }
-    }
-    return ok;
+    if (! ok || ls->split_retiring)
+        return false;
+
+    ls->startup_in_progress  = startup_in_progress;
+    ls->h1_write_in_progress = false;
+    if (split_mode && ls->split_role == kHttpClientSplitRoleUpload)
+        ls->split_upload_started = true;
+    if (custom_upgrade && ls->runtime_proto == kHttpClientRuntimeUpgradedRaw)
+        return httpclientTransportFinishCustomUpgrade(t, l, ls);
+
+    /* Ordinary HTTP/1 needs no response before releasing its startup FIFO.
+     * WebSocket and upgrade paths retain their existing readiness barriers. */
+    return httpclientTransportFlushPendingUp(t, l, ls);
 }
 
 bool httpclientTransportSendHttp1SplitRequestHeaders(tunnel_t *t, line_t *l)
@@ -1723,6 +1722,15 @@ static int httpclientOnFrameSendCallback(nghttp2_session *session, const nghttp2
     return 0;
 }
 
+void httpclientTransportInitializeHttp2Callbacks(nghttp2_session_callbacks *callbacks)
+{
+    nghttp2_session_callbacks_set_on_header_callback(callbacks, httpclientOnHeaderCallback);
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, httpclientOnDataChunkRecvCallback);
+    nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, httpclientOnFrameRecvCallback);
+    nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, httpclientOnStreamClosedCallback);
+    nghttp2_session_callbacks_set_on_frame_send_callback(callbacks, httpclientOnFrameSendCallback);
+}
+
 static bool httpclientSubmitHttp2RequestHeaders(httpclient_tstate_t *ts, httpclient_lstate_t *ls,
                                                 int32_t *stream_id_out)
 {
@@ -1951,12 +1959,6 @@ bool httpclientTransportEnsureHttp2Session(tunnel_t *t, line_t *l, httpclient_ls
 
     httpclient_tstate_t *ts = tunnelGetState(t);
 
-    nghttp2_session_callbacks_set_on_header_callback(ts->cbs, httpclientOnHeaderCallback);
-    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(ts->cbs, httpclientOnDataChunkRecvCallback);
-    nghttp2_session_callbacks_set_on_frame_recv_callback(ts->cbs, httpclientOnFrameRecvCallback);
-    nghttp2_session_callbacks_set_on_stream_close_callback(ts->cbs, httpclientOnStreamClosedCallback);
-    nghttp2_session_callbacks_set_on_frame_send_callback(ts->cbs, httpclientOnFrameSendCallback);
-
     if (nghttp2_session_client_new3(&ls->session, ts->cbs, ls, ts->ngoptions, NULL) != 0)
     {
         LOGE("HttpClient: nghttp2_session_client_new3 failed");
@@ -2021,12 +2023,6 @@ bool httpclientTransportHandleUpgradeAccepted(tunnel_t *t, line_t *l, httpclient
 
     if (ls->session == NULL)
     {
-        nghttp2_session_callbacks_set_on_header_callback(ts->cbs, httpclientOnHeaderCallback);
-        nghttp2_session_callbacks_set_on_data_chunk_recv_callback(ts->cbs, httpclientOnDataChunkRecvCallback);
-        nghttp2_session_callbacks_set_on_frame_recv_callback(ts->cbs, httpclientOnFrameRecvCallback);
-        nghttp2_session_callbacks_set_on_stream_close_callback(ts->cbs, httpclientOnStreamClosedCallback);
-        nghttp2_session_callbacks_set_on_frame_send_callback(ts->cbs, httpclientOnFrameSendCallback);
-
         if (nghttp2_session_client_new3(&ls->session, ts->cbs, ls, ts->ngoptions, NULL) != 0)
         {
             LOGE("HttpClient: nghttp2_session_client_new3 failed");
@@ -2159,7 +2155,7 @@ bool httpclientTransportDrainWebSocketDown(tunnel_t *t, line_t *l, httpclient_ls
                                                      payload == NULL ? 0 : sbufGetLength(payload));
         if (payload != NULL)
             lineReuseBuffer(l, payload);
-        if (! ok || ! lineIsAlive(l) || ! httpclientLinestateIsActive(ls))
+        if (! ok)
             return false;
         if (close)
             return true;
@@ -2167,8 +2163,7 @@ bool httpclientTransportDrainWebSocketDown(tunnel_t *t, line_t *l, httpclient_ls
     return true;
 }
 
-static void httpclientTransportCloseDirections(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, bool close_next,
-                                               bool close_prev)
+static void httpclientTransportCloseDirections(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, bool close_prev)
 {
     /*
      * A failed transport operation can mean a re-entrant Finish already
@@ -2181,15 +2176,9 @@ static void httpclientTransportCloseDirections(tunnel_t *t, line_t *l, httpclien
         return;
     }
 
-    if (ls->line_role == kHttpClientLineCarrier)
-    {
-        httpclientCarrierClose(t, l, close_prev);
-        return;
-    }
-
     lineRef(l);
 
-    bool send_next = close_next && ! ls->next_finished;
+    bool send_next = ! ls->next_finished;
     bool send_prev = close_prev && ! ls->prev_finished;
 
     ls->next_finished     = true;
@@ -2213,12 +2202,18 @@ static void httpclientTransportCloseDirections(tunnel_t *t, line_t *l, httpclien
 
 void httpclientTransportCloseBothDirections(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
-    httpclientTransportCloseDirections(t, l, ls, true, true);
+    if (ls->line_role == kHttpClientLineCarrier)
+    {
+        httpclientCarrierClose(t, l);
+        return;
+    }
+    httpclientTransportCloseDirections(t, l, ls, true);
 }
 
 void httpclientTransportCloseNextDirection(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
-    httpclientTransportCloseDirections(t, l, ls, true, false);
+    assert(ls->line_role != kHttpClientLineCarrier);
+    httpclientTransportCloseDirections(t, l, ls, false);
 }
 
 bool httpclientTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *payload,
@@ -2340,7 +2335,7 @@ static bool httpclientTransportDrainRawDown(tunnel_t *t, line_t *l, httpclient_l
             continue;
         }
 
-        if (! httpclientForwardDownstreamPayload(t, l, ls, buf) || ! httpclientLinestateIsActive(ls))
+        if (! httpclientForwardDownstreamPayload(t, l, ls, buf))
         {
             return false;
         }
@@ -2524,9 +2519,8 @@ bool httpclientTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpclient_lstate
 
         ptr += (size_t) ret;
         len -= (uint32_t) ret;
-        /* Neighbor callbacks run only after nghttp2 has returned. A callback
-         * can retire the session, so validate before feeding another slice. */
-        if (! httpclientTransportDrainHttp2Received(t, l, ls) || ! lineIsAlive(l) || ! httpclientLinestateIsActive(ls))
+        /* Drain decoded events outside nghttp2 before feeding another slice. */
+        if (! httpclientTransportDrainHttp2Received(t, l, ls))
         {
             lineReuseBuffer(l, buf);
             return false;

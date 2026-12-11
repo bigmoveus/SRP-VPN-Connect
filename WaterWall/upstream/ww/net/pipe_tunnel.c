@@ -78,6 +78,7 @@ struct pipe_pair_s
 typedef enum pipe_message_type_e
 {
     kPipeMessageInit,
+    kPipeMessageInitPaused,
     kPipeMessageEst,
     kPipeMessageFin,
     kPipeMessagePayload,
@@ -208,6 +209,8 @@ static void pipePairMaybeUnregister(pipe_pair_t *pair)
     }
 }
 
+/* Callers hold an attached side on its worker, or are rolling back an owned
+ * side before any Init could reach its worker. */
 static void pipePairDetach(pipe_pair_t *pair, line_t *line)
 {
     atomic_bool *attached;
@@ -227,19 +230,16 @@ static void pipePairDetach(pipe_pair_t *pair, line_t *line)
         attached = &pair->owned_attached;
     }
 
-    if (! atomicExchangeExplicit(attached, false, memory_order_acq_rel))
-    {
-        return;
-    }
+    const bool was_attached = atomicExchangeExplicit(attached, false, memory_order_acq_rel);
+    assert(was_attached);
+    discard was_attached;
 
     pipe_flow_t *incoming = line == pair->owned_line ? &pair->up : &pair->down;
     closeDrainEnd(&incoming->finish);
     bufferqueueDestroy(&incoming->pending);
     pipetunnel_line_state_t *ls = lineGetState(line, pair->wrapper);
-    if (ls->pair == pair)
-    {
-        memoryZero(ls, sizeof(*ls));
-    }
+    assert(ls->pair == pair);
+    memoryZero(ls, sizeof(*ls));
 
     /* This attached side's pair reference. The pair-held line references are
      * released together only after both sides and all messages detach. */
@@ -252,11 +252,13 @@ static void pipeCloseBorrowed(pipe_pair_t *pair)
     line_t   *line = pair->borrowed_line;
     tunnel_t *t    = pair->wrapper;
 
+    /* The direct upstream Finish sets this flag and detaches on this worker. */
+    assert(! atomicLoadExplicit(&pair->prev_finished, memory_order_acquire));
     pipePairRef(pair);
     lineRefForce(line);
     pipePairDetach(pair, line);
 
-    if (lineIsAlive(line) && ! atomicLoadExplicit(&pair->prev_finished, memory_order_acquire))
+    if (lineIsAlive(line))
     {
         tunnelPrevDownStreamFinish(t, line);
     }
@@ -269,19 +271,20 @@ static void pipeCloseOwned(pipe_pair_t *pair)
     line_t   *line = pair->owned_line;
     tunnel_t *t    = pair->wrapper;
 
+    /* The direct downstream Finish sets this flag and detaches on this worker.
+     * A source-worker rollback reaches here only before the companion's Init. */
+    assert(! atomicLoadExplicit(&pair->next_finished, memory_order_acquire));
     pipePairRef(pair);
     lineRefForce(line);
     pipePairDetach(pair, line);
 
-    if (lineIsAlive(line) && atomicLoadExplicit(&pair->owned_init_delivered, memory_order_acquire) &&
-        ! atomicLoadExplicit(&pair->next_finished, memory_order_acquire))
+    /* Reconciliation entered with the owned side attached. Detaching it keeps
+     * nested reconciliation from closing it while next receives Finish. */
+    if (atomicLoadExplicit(&pair->owned_init_delivered, memory_order_acquire))
     {
         tunnelNextUpStreamFinish(t, line);
     }
-    if (lineIsAlive(line))
-    {
-        lineDestroy(line);
-    }
+    lineDestroy(line);
     lineUnref(line);
     pipePairUnref(pair);
 }
@@ -308,6 +311,7 @@ static void pipeEscalateRefusal(void)
      * race it and replace status zero with an operational failure. */
     if (! signalmanagerRequestShutdownPreservingAcceptedStatus(1))
     {
+        LOGF("PipeTunnel: required owner message was refused; orderly shutdown unavailable");
         abortProgramNow(1);
     }
 }
@@ -329,12 +333,10 @@ static void cleanupQueuedPipeMessage(void *arg1, void *arg2, void *arg3, worker_
     line_t      *line_to = arg2;
     sbuf_t      *payload = arg3;
 
+    /* Leave remaining attachments for worker Stop. Cancellation can run
+     * on the destination worker before the sender's close returns. */
     atomicStoreExplicit(&pair->terminal, true, memory_order_release);
     pipeDiscardPayload(payload);
-    if (currentThreadOwnsWorker(lineGetWID(line_to)))
-    {
-        pipeReconcileLine(pair, line_to);
-    }
     lineUnref(line_to);
     pipePairUnref(pair);
 }
@@ -349,11 +351,10 @@ static bool pipeMessageLineIsUsable(pipe_pair_t *pair, line_t *line_to, sbuf_t *
 
     if (alive && attached && ! terminal)
     {
-        pipetunnel_line_state_t *ls = lineGetState(line_to, pair->wrapper);
-        if (ls->pair == pair)
-        {
-            return true;
-        }
+        /* Dispatch runs on the receiving worker. A slot can only be cleared
+         * or reused after that side's attachment has been cleared. */
+        assert(((pipetunnel_line_state_t *) lineGetState(line_to, pair->wrapper))->pair == pair);
+        return true;
     }
 
     // A message queued before this exact side sent Finish cannot be delivered
@@ -475,8 +476,17 @@ static void pipeApplyUp(pipe_pair_t *pair, line_t *line_to, sbuf_t *payload, pip
     switch (type)
     {
     case kPipeMessageInit:
+    case kPipeMessageInitPaused:
         atomicStoreExplicit(&pair->owned_init_delivered, true, memory_order_release);
         tunnelUpStreamInit(next, line_to);
+        if (type == kPipeMessageInitPaused)
+        {
+            if (! pipeMessageLineIsUsable(pair, line_to, NULL))
+                return;
+            /* A return write from Init may already have notified this producer. */
+            if (pipeApplyPressure(&pair->down, true))
+                tunnelUpStreamPause(next, line_to);
+        }
         break;
     case kPipeMessageEst:
         tunnelUpStreamEst(next, line_to);
@@ -543,6 +553,7 @@ static void pipeApplyDown(pipe_pair_t *pair, line_t *line_to, sbuf_t *payload, p
             tunnelDownStreamResume(prev, line_to);
         break;
     case kPipeMessageInit:
+    case kPipeMessageInitPaused:
     case kPipeMessageFin:
         assert(false);
         break;
@@ -567,6 +578,7 @@ static void pipeApplyDown(pipe_pair_t *pair, line_t *line_to, sbuf_t *payload, p
     }
 
 PIPE_UP_RECEIVER(onMsgReceivedUpInit, kPipeMessageInit)
+PIPE_UP_RECEIVER(onMsgReceivedUpInitPaused, kPipeMessageInitPaused)
 PIPE_UP_RECEIVER(onMsgReceivedUpEst, kPipeMessageEst)
 PIPE_UP_RECEIVER(onMsgReceivedUpFin, kPipeMessageFin)
 PIPE_UP_RECEIVER(onMsgReceivedUpPayload, kPipeMessagePayload)
@@ -587,6 +599,8 @@ static WorkerMessageCallback pipeUpCallback(pipe_message_type_t type)
     {
     case kPipeMessageInit:
         return (WorkerMessageCallback) onMsgReceivedUpInit;
+    case kPipeMessageInitPaused:
+        return (WorkerMessageCallback) onMsgReceivedUpInitPaused;
     case kPipeMessageEst:
         return (WorkerMessageCallback) onMsgReceivedUpEst;
     case kPipeMessageFin:
@@ -616,6 +630,7 @@ static WorkerMessageCallback pipeDownCallback(pipe_message_type_t type)
     case kPipeMessageResume:
         return (WorkerMessageCallback) onMsgReceivedDownResume;
     case kPipeMessageInit:
+    case kPipeMessageInitPaused:
         return NULL;
     }
     return NULL;
@@ -833,6 +848,22 @@ static void pipetunnelDefaultUpStreamResume(tunnel_t *t, line_t *line)
     pipeReceivePressure(pair, line, &pair->down, false);
 }
 
+bool pipeReplayUpStreamPayload(tunnel_t *child, line_t *line, sbuf_t *payload)
+{
+    assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
+    tunnel_t    *wrapper = getParentTunnel(child);
+    pipe_pair_t *pair    = pipeLinePair(wrapper, line);
+    assert(pair != NULL && pair->borrowed_line == line);
+
+    pipePairRef(pair); /* Pins both lines across synchronous refusal or producer Pause. */
+    tunnelUpStreamPayload(wrapper, line, payload);
+    const bool can_continue = lineIsAlive(line) && pipeLinePair(wrapper, line) == pair &&
+                              atomicLoadExplicit(&pair->owned_attached, memory_order_acquire) &&
+                              ! atomicLoadExplicit(&pair->terminal, memory_order_acquire);
+    pipePairUnref(pair);
+    return can_continue;
+}
+
 static void pipetunnelDefaultDownStreamInit(tunnel_t *t, line_t *line)
 {
     discard t;
@@ -887,10 +918,8 @@ static void pipetunnelDefaultDownStreamFin(tunnel_t *t, line_t *line)
             pipeEscalateRefusal();
         }
     }
-    if (lineIsAlive(line))
-    {
-        lineDestroy(line);
-    }
+    /* The queued Finish can only reconcile the borrowed side. */
+    lineDestroy(line);
     pipePairUnref(pair);
 }
 
@@ -1248,8 +1277,9 @@ bool pipeTo(tunnel_t *t, line_t *line, wid_t wid_to)
     state->pairs = pair;
     mutexUnlock(&state->pairs_lock);
 
-    const pipe_send_result_t result   = pipeSend(pair, owned, kPipeMessageInit, NULL, true);
-    const bool               admitted = result == kPipeSendAdmitted;
+    const pipe_message_type_t init     = pair->down.paused ? kPipeMessageInitPaused : kPipeMessageInit;
+    const pipe_send_result_t  result   = pipeSend(pair, owned, init, NULL, true);
+    const bool                admitted = result == kPipeSendAdmitted;
     if (! admitted)
     {
         LOGE("PipeTunnel: failed to admit required Init from worker %d to worker %d",

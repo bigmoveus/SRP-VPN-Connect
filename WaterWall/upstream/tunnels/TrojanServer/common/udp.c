@@ -29,13 +29,11 @@ static bool trojanserverAddressFromContext(const address_context_t *ctx, socks_a
 void trojanserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool close_next)
 {
     trojanserver_lstate_t *remote = lineGetState(remote_l, t);
-    if (remote->phase == kTrojanServerPhaseClosing)
-        return;
+    assert(remote->line_kind == kTrojanServerLineKindUdpRemote);
     lineRef(remote_l);
     line_t *client_l = remote->client_line; // Persistent association reference remains held through cleanup.
     trojanserver_lstate_t *client           = lineGetState(client_l, t);
     bool                   next_initialized = remote->next_initialized;
-    remote->phase                           = kTrojanServerPhaseClosing;
     trojanserver_remote_map_t_erase(&client->udp_remote_lines, remote->remote_key);
     if (remote->next_paused)
     {
@@ -48,8 +46,7 @@ void trojanserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool 
     trojanserverLinestateDestroy(remote);
     if (close_next && next_initialized)
         tunnelNextUpStreamFinish(t, remote_l);
-    if (lineIsAlive(remote_l))
-        lineDestroy(remote_l);
+    lineDestroy(remote_l);
     /* Pump admission suppresses restart during whole-association teardown. */
     if (lineIsAlive(client_l))
         trojanserverPump(t, client_l);
@@ -115,9 +112,6 @@ line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, troj
     trojanserver_remote_map_t_iter it     = trojanserver_remote_map_t_find(&client->udp_remote_lines, &lookup);
     if (it.ref != NULL)
         return it.ref->second;
-    /* Existing backends may receive final bytes; shutdown must not create new ones. */
-    if (UNLIKELY(! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(client_l)))))
-        return NULL;
     trojanserver_remote_key_t *key = memoryAllocate(sizeof(*key));
     *key                          = lookup;
     line_t                *line   = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), lineGetWID(client_l));
@@ -141,10 +135,11 @@ line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, troj
     lineRef(line);
     remote->next_initialized = true;
     tunnelNextUpStreamInit(t, line);
-    bool alive = lineIsAlive(line) && lineIsAlive(client_l);
-    assert(! alive || remote->client_line == client_l);
+    /* Client teardown closes every registered backend before returning. */
+    bool remote_alive = lineIsAlive(line);
+    assert(! remote_alive || remote->client_line == client_l);
     lineUnref(line);
-    return alive ? line : NULL;
+    return remote_alive ? line : NULL;
 
 unpublished:
     /* No map membership or next Init: settle only this creator's resources. */

@@ -5,7 +5,7 @@
 void muxserverTunnelDownStreamPause(tunnel_t *t, line_t *child_l)
 {
     muxserver_tstate_t *ts_shutdown = tunnelGetState(t);
-    if (ts_shutdown->worker_states[lineGetWID(child_l)].quiescing)
+    if (muxserverAdmissionClosedOnWorker(&ts_shutdown->worker_states[lineGetWID(child_l)]))
     {
         return;
     }
@@ -14,8 +14,14 @@ void muxserverTunnelDownStreamPause(tunnel_t *t, line_t *child_l)
 
     assert(child_ls->is_child);
 
-    child_ls->paused = true;
+    if (child_ls->close_state == kMuxServerChildCloseParentGonePending ||
+        child_ls->close_state == kMuxServerChildCloseParentGoneDraining)
+    {
+        muxserverSetDetachedPaused(t, child_ls, true);
+        return;
+    }
 
+    child_ls->paused = true;
     if (child_ls->close_state != kMuxServerChildCloseOpen)
     {
         return;

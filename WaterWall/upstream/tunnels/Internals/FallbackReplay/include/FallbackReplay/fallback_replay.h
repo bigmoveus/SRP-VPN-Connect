@@ -35,6 +35,10 @@ typedef struct fallback_replay_s
     buffer_queue_t                  pending;
     const fallback_replay_config_t *config;
     tunnel_t                       *branch;
+    wloop_deferred_t                deferred;
+    line_t                         *deferred_line;
+    tunnel_t                       *deferred_owner;
+    LineTaskFnNoBuf                 deferred_task;
     bool                            initializing : 1;
     bool                            startup : 1;
     bool                            dispatching : 1;
@@ -85,11 +89,11 @@ fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_
 fallback_replay_result_e fallbackReplayDrainOne(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
                                                 LineTaskFnNoBuf task, bool *dispatched);
 
-/* The node MUST publish its Closing phase or finished-side guard first,
- * suppressing callbacks toward the finished previous side. Drain at most one
- * final batch, or discard while
- * branch Init is still executing. On Ok, destroy the node state before
- * sending branch Finish iff send_finish is true. Gone permits neither action. */
+/* Call on the first previous-side Finish for an active replay. The node MUST
+ * publish its Closing phase or finished-side guard first, suppressing callbacks
+ * toward the finished previous side. Drain at most one final batch, or discard
+ * it while branch Init is still executing. On Ok, destroy the node state before
+ * sending branch Finish if send_finish is true. Gone permits neither action. */
 fallback_replay_result_e fallbackReplayCloseFromPrev(fallback_replay_t *replay, line_t *line, bool *send_finish);
 
 /* Consume a branch Finish nested in the final replay. Other branch Finish

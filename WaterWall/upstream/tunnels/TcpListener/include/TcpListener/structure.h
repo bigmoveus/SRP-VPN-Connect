@@ -9,10 +9,8 @@ typedef struct tcplistener_tstate_s
     atomic_bool          stopping;    // prevents queued accepts after tunnel stop
 
     // These fields are read from json
-    char    *listen_address;           // address to listen on
-    uint16_t listen_port_min;          // min port to listen on (minimum of the range)
-    uint16_t listen_port_max;          // max port to listen on (maximum of the range)
-    bool     option_tcp_no_delay;      // apply TCP no delay option on sockets
+    char    *listen_address;      // address to listen on
+    bool     option_tcp_no_delay; // apply TCP no delay option on sockets
     bool     linger_on_normal_close;
     int      send_buffer_size;         // optional socket SO_SNDBUF size
     int      recv_buffer_size;         // optional socket SO_RCVBUF size
@@ -74,7 +72,6 @@ void tcplistenerTunnelDownStreamResume(tunnel_t *t, line_t *l);
 void tcplistenerLinestateInitialize(tcplistener_lstate_t *ls, wio_t *io, tunnel_t *t, line_t *l);
 void tcplistenerLinestateDestroy(tcplistener_lstate_t *ls);
 
-local_idle_table_t *tcplistenerGetWorkerIdleTable(tcplistener_tstate_t *ts);
 local_idle_table_t *tcplistenerGetLineIdleTable(tcplistener_tstate_t *ts, line_t *l);
 void                tcplistenerFlushWriteQueue(tcplistener_lstate_t *lstate);
 void                tcplistenerOnInboundConnected(wevent_t *ev);

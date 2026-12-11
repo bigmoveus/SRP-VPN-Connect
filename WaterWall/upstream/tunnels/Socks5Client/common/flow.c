@@ -4,8 +4,7 @@
 
 static void tryBypass(tunnel_t *t, line_t *l)
 {
-    if (! tunnelIsActiveForLine(t, l) || ! socks5clientHasLineState(t, l))
-        return;
+    /* A successful source-pressure update leaves this line and its state live. */
     socks5client_lstate_t *ls = lineGetState(l, t);
     if (ls->kind != kSocks5ClientLineKindDirect || ls->phase != kSocks5ClientPhaseEstablished || ls->input_draining ||
         ls->draining_up || ls->source_pause_sent || bufferqueueGetEntryCount(&ls->pending_up) != 0 ||
@@ -106,6 +105,8 @@ bool socks5clientDrainPending(tunnel_t *t, line_t *l)
 void socks5clientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 {
     socks5client_lstate_t *ls = lineGetState(l, t);
+    if (ls->phase == kSocks5ClientPhaseClosing)
+        return;
     if (ls->kind == kSocks5ClientLineKindDirect)
     {
         ls->next_paused = paused;
@@ -113,22 +114,18 @@ void socks5clientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
             tryBypass(t, l);
         return;
     }
-    ls->next_paused           = paused;
+    assert(ls->kind == kSocks5ClientLineKindUdpControl || ls->kind == kSocks5ClientLineKindUdpRelay);
+    ls->next_paused = paused;
     if (! paused && ! socks5clientMaybeSendGreeting(t, l))
         return;
-    line_t *application = (ls->kind == kSocks5ClientLineKindUdpControl || ls->kind == kSocks5ClientLineKindUdpRelay)
-                              ? ls->application_line
-                              : l;
+    line_t *application = ls->application_line;
     if (application == NULL)
         return;
     socks5client_lstate_t *application_ls = lineGetState(application, t);
-    if (application != l)
-    {
-        socks5client_lstate_t *control =
-            application_ls->control_line ? lineGetState(application_ls->control_line, t) : NULL;
-        socks5client_lstate_t *relay = application_ls->udp_line ? lineGetState(application_ls->udp_line, t) : NULL;
-        application_ls->next_paused  = (control && control->next_paused) || (relay && relay->next_paused);
-    }
+    socks5client_lstate_t *control =
+        application_ls->control_line ? lineGetState(application_ls->control_line, t) : NULL;
+    socks5client_lstate_t *relay = application_ls->udp_line ? lineGetState(application_ls->udp_line, t) : NULL;
+    application_ls->next_paused  = (control && control->next_paused) || (relay && relay->next_paused);
     if (application_ls->next_paused)
     {
         discard updateSourcePressure(t, application, false);

@@ -18,8 +18,7 @@ static sbuf_t *connectionfisherserverMakeReply(line_t *l)
 void connectionfisherserverCloseLineFromUpstream(tunnel_t *t, line_t *l)
 {
     connectionfisherserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kConnectionFisherServerPhaseClosing)
-        return;
+    assert(ls->phase != kConnectionFisherServerPhaseClosing);
     const bool close_next = ls->phase == kConnectionFisherServerPhaseEstablished;
     connectionfisherserverLinestateDestroy(ls);
 
@@ -32,8 +31,7 @@ void connectionfisherserverCloseLineFromUpstream(tunnel_t *t, line_t *l)
 void connectionfisherserverCloseLineFromDownstream(tunnel_t *t, line_t *l)
 {
     connectionfisherserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kConnectionFisherServerPhaseClosing)
-        return;
+    assert(ls->phase != kConnectionFisherServerPhaseClosing);
     connectionfisherserverLinestateDestroy(ls);
     tunnelPrevDownStreamFinish(t, l);
 }
@@ -41,8 +39,7 @@ void connectionfisherserverCloseLineFromDownstream(tunnel_t *t, line_t *l)
 void connectionfisherserverCloseLineFromProtocolError(tunnel_t *t, line_t *l)
 {
     connectionfisherserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kConnectionFisherServerPhaseClosing)
-        return;
+    assert(ls->phase != kConnectionFisherServerPhaseClosing);
     const bool close_next = ls->phase == kConnectionFisherServerPhaseEstablished;
     lineRef(l);
     connectionfisherserverLinestateDestroy(ls);

@@ -52,7 +52,7 @@ enum connection_status
     kCsUploadDirect,
     kCsDownloadInTable,
     kCsDownloadDirect,
-    kCsDownloadFinishPending,
+    kCsTransportFinishPending,
     kCsUploadDetached
 };
 
@@ -84,17 +84,19 @@ typedef struct halfduplexserver_lstate_s
 
     halfduplex_pair_id_t pair_id;
     // Only the owned main line attaches/owns startup resources.
-    sbuf_t         *startup_initial;
-    buffer_pool_t  *startup_pool;
-    buffer_budget_t startup_budget;
-    buffer_queue_t  startup_pending;
-    bool            startup_active;
-    bool            startup_initializing;
-    bool            startup_dispatching;
-    bool            next_paused;
-    bool            source_paused;
-    unsigned        handoff_depth;
-    close_drain_t   close_drain;
+    sbuf_t          *startup_initial;
+    buffer_pool_t   *startup_pool;
+    buffer_budget_t  startup_budget;
+    buffer_queue_t   startup_pending;
+    bool             startup_active;
+    bool             startup_initializing;
+    bool             startup_dispatching;
+    bool             next_paused;
+    bool             source_paused;
+    bool             close_start_pending;
+    unsigned         handoff_depth;
+    close_drain_t    close_drain;
+    wloop_deferred_t close_deferred;
 } halfduplexserver_lstate_t;
 
 typedef struct halfduplexserver_detached_upload_s
@@ -176,8 +178,12 @@ void halfduplexserverAbortPair(tunnel_t *t, line_t *main);
 void halfduplexserverAbortDirectTransportPair(tunnel_t *t, line_t *line, bool is_download);
 void halfduplexserverDiscardWaitingUpload(tunnel_t *t, line_t *line);
 void halfduplexserverDetachWaitingUpload(tunnel_t *t, line_t *line);
+void halfduplexserverDetachTransport(tunnel_t *t, line_t *line);
+void halfduplexserverFinishPendingTransport(tunnel_t *t, line_t *line);
+void halfduplexserverScheduleTransportFinish(tunnel_t *t, line_t *line, bool may_finish_inline);
 void halfduplexserverBeginServiceClose(tunnel_t *t, line_t *main, uint64_t deadline_ms);
 void halfduplexserverCloseService(tunnel_t *t, line_t *main, bool send_finish, const char *reason);
+void halfduplexserverStartUploadCloseDrain(tunnel_t *t, line_t *main);
 void halfduplexserverPumpClose(tunnel_t *t, line_t *main);
 void halfduplexserverSendServicePayload(tunnel_t *t, line_t *main, sbuf_t *buf);
 void halfduplexserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);

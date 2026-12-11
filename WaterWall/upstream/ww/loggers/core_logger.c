@@ -1,4 +1,5 @@
 #include "core_logger.h"
+#include "wlog_internal.h"
 
 struct logger_s;
 static logger_t *core_logger = NULL;
@@ -31,13 +32,12 @@ static void coreLoggerHandleOnlyStdStream(int loglevel, const char *buf, int len
 static void coreLoggerHandleWithStdStream(int loglevel, const char *buf, int len)
 {
     coreLoggerHandleOnlyStdStream(loglevel, buf, len);
-    loggerWrite(core_logger, buf, len);
+    loggerWriteWithLevel(core_logger, loglevel, buf, len);
 }
 
 static void coreLoggerHandle(int loglevel, const char *buf, int len)
 {
-    discard loglevel;
-    loggerWrite(core_logger, buf, len);
+    loggerWriteWithLevel(core_logger, loglevel, buf, len);
 }
 
 logger_t *getCoreLogger(void)
@@ -59,12 +59,12 @@ logger_t *createCoreLogger(const char *log_file, bool console)
         return NULL;
     }
 
-    bool path_accepted = ((log_file != NULL) && loggerSetFile(logger, log_file)) != 0;
+    bool path_accepted = loggerSetFile(logger, log_file);
     if (console)
     {
         if (path_accepted)
         {
-            loggerSetHandler(logger, coreLoggerHandleWithStdStream);
+            loggerSetBuiltinFileHandler(logger, coreLoggerHandleWithStdStream, true);
         }
         else
         {
@@ -74,7 +74,7 @@ logger_t *createCoreLogger(const char *log_file, bool console)
     }
     else if (path_accepted)
     {
-        loggerSetHandler(logger, coreLoggerHandle);
+        loggerSetBuiltinFileHandler(logger, coreLoggerHandle, false);
     }
     else
     {

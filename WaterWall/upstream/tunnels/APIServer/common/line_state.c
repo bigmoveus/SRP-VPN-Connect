@@ -56,15 +56,17 @@ void apiserverAbandonJob(apiserver_lstate_t *ls)
     }
 }
 
+void apiserverCancelWakeups(apiserver_lstate_t *ls)
+{
+    if (wloopDeferPending(&ls->continuation))
+        discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->line)), &ls->continuation);
+    wtimerDeleteAndClear(&ls->timer);
+}
+
 void apiserverLinestateDestroy(apiserver_lstate_t *ls)
 {
     apiserver_tstate_t *ts = tunnelGetState(ls->tunnel);
-    if (ls->timer)
-    {
-        weventSetUserData(ls->timer, NULL);
-        wtimerDelete(ls->timer);
-        ls->timer = NULL;
-    }
+    apiserverCancelWakeups(ls);
     apiserverAbandonJob(ls);
     while (ls->input_head)
     {
@@ -95,7 +97,7 @@ void apiserverLinestateDestroy(apiserver_lstate_t *ls)
     atomicSub(&ts->session_count, 1);
     apiserverRelease(ls, sizeof(*ls));
     bufferbudgetAssertEmpty(&ls->budget);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 void apiserverCloseSession(tunnel_t *t, line_t *line)
@@ -140,7 +142,7 @@ bool apiserverLinestateInitialize(tunnel_t *t, line_t *line)
                  ts->limits.max_sessions);
         if (admitted)
             atomicSub(&ts->session_count, 1);
-        memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+        lineZeroState(ls, sizeof(*ls));
         return false;
     }
     wid_t wid         = lineGetWID(line);

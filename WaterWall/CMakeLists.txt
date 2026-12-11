@@ -75,6 +75,7 @@ set(SRP_NODES
     KEEPALIVE_CLIENT:KeepAliveClient
     HALFDUPLEX_CLIENT:HalfDuplexClient
     CONNECTIONSTRIPE_CLIENT:ConnectionStripeClient
+    PRECONNECT_CLIENT:PreConnectClient
     RTMP_CLIENT:RtmpClient
     ENET_CLIENT:EnetClient
     GNS_CLIENT:GnsClient

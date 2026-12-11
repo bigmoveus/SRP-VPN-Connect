@@ -7,17 +7,10 @@ void tlsclientTunnelUpStreamFinish(tunnel_t *t, line_t *l)
     lineRef(l);
 
     tlsclient_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->upstream_finished)
-    {
-        lineUnref(l);
-        return;
-    }
-
-    ls->upstream_finished = true;
+    ls->upstream_finished  = true;
     tlsclientCancelShapedOutputTimer(ls);
 
-    if (ls->shaping_output.initialized && ! tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output))
+    if (! tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output))
     {
         if (! tlsclientDrainShapedOutput(t, l, ls, true))
         {
@@ -35,18 +28,6 @@ void tlsclientTunnelUpStreamFinish(tunnel_t *t, line_t *l)
             }
             LOGW("TlsClient: could not synchronously drain final shaped ciphertext; discarding the remainder");
             goto finish;
-        }
-
-        if (! lineIsAlive(l))
-        {
-            lineUnref(l);
-            return;
-        }
-        ls = lineGetState(l, t);
-        if (ls->tunnel != t)
-        {
-            lineUnref(l);
-            return;
         }
     }
 

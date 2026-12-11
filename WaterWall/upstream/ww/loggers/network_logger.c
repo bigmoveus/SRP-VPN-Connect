@@ -1,4 +1,5 @@
 #include "network_logger.h"
+#include "wlog_internal.h"
 
 struct logger_s;
 
@@ -32,13 +33,12 @@ static void networkLoggerHandleOnlyStdStream(int loglevel, const char *buf, int 
 static void networkLoggerHandleWithStdStream(int loglevel, const char *buf, int len)
 {
     networkLoggerHandleOnlyStdStream(loglevel, buf, len);
-    loggerWrite(network_logger, buf, len);
+    loggerWriteWithLevel(network_logger, loglevel, buf, len);
 }
 
 static void networkLoggerHandle(int loglevel, const char *buf, int len)
 {
-    discard loglevel;
-    loggerWrite(network_logger, buf, len);
+    loggerWriteWithLevel(network_logger, loglevel, buf, len);
 }
 
 logger_t *getNetworkLogger(void)
@@ -59,12 +59,12 @@ logger_t *createNetworkLogger(const char *log_file, bool console)
     {
         return NULL;
     }
-    bool path_accepted = ((log_file != NULL) && loggerSetFile(logger, log_file)) != 0;
+    bool path_accepted = loggerSetFile(logger, log_file);
     if (console)
     {
         if (path_accepted)
         {
-            loggerSetHandler(logger, networkLoggerHandleWithStdStream);
+            loggerSetBuiltinFileHandler(logger, networkLoggerHandleWithStdStream, true);
         }
         else
         {
@@ -74,7 +74,7 @@ logger_t *createNetworkLogger(const char *log_file, bool console)
     }
     else if (path_accepted)
     {
-        loggerSetHandler(logger, networkLoggerHandle);
+        loggerSetBuiltinFileHandler(logger, networkLoggerHandle, false);
     }
     else
     {

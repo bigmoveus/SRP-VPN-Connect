@@ -9,13 +9,14 @@
 #include "tunnel.h"
 #include "wevent.h"
 #include "wfrand.h"
-#include "wloop.h"
+#include "wloop_internal.h"
 #include "worker_messages.h"
 #include "wthread.h"
 
 #include "loggers/internal_logger.h"
 
 #include "loggers/dns_logger.h"
+#include "wlog_internal.h"
 
 thread_local wid_t tl_wid = kInvalidWID;
 
@@ -65,11 +66,13 @@ void workerBindCurrentThread(worker_t *worker)
     }
 
     tl_wid      = wid;
+    loggerBindProducer(wid);
     worker->tid = getTID();
 }
 
 void workerUnbindCurrentThread(void)
 {
+    loggerUnbindProducer();
     tl_wid = kInvalidWID;
 }
 
@@ -133,7 +136,8 @@ static worker_quiesce_request_result_e workerRequestQuiesceInternal(worker_t    
         worker->lifecycle_context_set = true;
     }
     workerPublishLifecycleLocked(worker, kWorkerLifecycleQuiesceRequested);
-    workerMessagesCloseAdmissionLocked(worker);
+    /* A request wakes the owner without interrupting its current turn. The
+     * owner closes message admission before entering quiescence. */
     const bool woken = wloopRequestQuiesce(worker->loop);
     timedmutexUnlock(&worker->control_mutex);
     if (already_requested)
@@ -252,6 +256,8 @@ void workerPerformQuiesce(worker_t *worker, const ww_lifecycle_context_t *contex
         return;
     }
 
+    wloopBeginQuiesce(worker->loop);
+
     if (worker->wid == 0)
     {
         globalstateStopSystemLoadSampler();
@@ -263,6 +269,7 @@ void workerPerformQuiesce(worker_t *worker, const ww_lifecycle_context_t *contex
     asyncdnsCleanup(&worker->dns_resolver);
     workerMessagesCleanupPending(worker);
     wloopQuiesceNormalWork(worker->loop);
+    /* Both worker entry paths reach here after normal dispatch has returned. */
     workerPublishLifecycle(worker, kWorkerLifecycleQuiesced);
 }
 
@@ -459,7 +466,7 @@ bool workerInit(worker_t *worker, wid_t wid)
     }
 
     // The loop depends on the worker's buffer pool.
-    worker->loop             = wloopCreate(0, worker->buffer_pool, wid);
+    worker->loop             = wloopCreateWorker(0, worker->buffer_pool, wid);
     worker->loop->timer_pool = worker->timer_pool;
 
     int dns_rc = asyncdnsInit(&worker->dns_resolver, worker->loop, &GSTATE.dns_options);
@@ -563,7 +570,7 @@ int workerResolveDomainServiceFamilyAsync(wid_t wid, const char *domain, const c
     }
 
     worker_t *worker = getWorker(wid);
-    if (UNLIKELY(worker->loop == NULL || ! wloopNormalDispatchAllowed(worker->loop)))
+    if (UNLIKELY(worker->loop == NULL || wloopIsQuiescing(worker->loop)))
     {
         // The worker is tearing down; its resolver was already cleaned up.
         return ARES_ECANCELLED;

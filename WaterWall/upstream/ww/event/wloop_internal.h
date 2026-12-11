@@ -2,6 +2,9 @@
 
 #include "wevent.h"
 
+/* Construct a loop permanently bound to its registered worker WID. */
+wloop_t *wloopCreateWorker(int flags, buffer_pool_t *pool, long wid);
+
 wio_t *wloopCreateUdpListener(wloop_t *loop, const char *host, int port, const char *interface_name, int fwmark,
                               int send_buffer_size, int recv_buffer_size);
 
@@ -15,21 +18,25 @@ enum
 bool wloopPostEvent(wloop_t *loop, wevent_t *ev);
 /* Cleanup roots accepted here are drained before the worker publishes Quiesced. */
 bool wloopPostControlEvent(wloop_t *loop, wevent_t *ev);
+/* Prepare the control wake transport under exclusive startup ownership, with
+ * the loop's worker pools available and before dispatch or producer handoff. */
+bool wloopPrepareWakeup(wloop_t *loop);
+/* Owner-side dispatch after consuming the control wake transport. */
+void wloopDispatchWakeup(wloop_t *loop);
 
 /* Deferred socket operations resolve their original descriptor slot and WIO ID on dispatch. */
 wevent_t wioMakeDeferredEvent(const wio_t *io, wevent_cb cb);
 wio_t   *wioResolveDeferredEvent(const wevent_t *ev);
 
-bool wloopNormalAdmissionBegin(wloop_t *loop);
-void wloopNormalAdmissionEnd(wloop_t *loop);
 /* The wake transport is control infrastructure and remains admissible while normal work closes. */
 bool wloopIOIsControl(const wio_t *io);
-int  wioAddAlreadyAdmitted(wio_t *io, wio_cb cb, int events);
 
 typedef void (*wloop_callback_root_cb)(void *context);
 
+/* Require a live, non-NULL loop and non-NULL callback; context may be NULL. */
 bool wloopInvokeNormalCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context);
 void wloopInvokeControlCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context);
+/* Require a valid WIO. A NULL write callback is an ordinary no-op. */
 bool wloopInvokeWriteCallback(wio_t *io, wwrite_cb cb);
 
 static inline sbuf_t *wioGetTcpReadBuffer(wio_t *io)
@@ -57,4 +64,9 @@ static inline void wioUpdateTcpReadCapacity(wio_t *io, uint32_t received, uint32
 /* Reproduce the exact due one-shot state after heap removal and before pending
  * dispatch, so raw-loop destruction can verify its reclamation route. */
 void wtimerTestMakePendingOneShot(wtimer_t *timer);
+#endif
+
+#ifdef WW_IDLE_TABLE_TEST_SEAM
+/* Dispatch a repeating timer through the pending queue without refreshing the test clock. */
+void wtimerTestDispatchRepeating(wtimer_t *timer);
 #endif

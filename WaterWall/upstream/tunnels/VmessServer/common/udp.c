@@ -94,6 +94,7 @@ static bool sameTarget(const address_context_t *a, const address_context_t *b)
                                    : memoryEqual(&a->ip_address.u_addr.ip6, &b->ip_address.u_addr.ip6, 16);
 }
 
+/* A non-NULL result also leaves the client line and its state usable. */
 static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, vmessserver_lstate_t *client,
                                  const address_context_t *target)
 {
@@ -124,8 +125,8 @@ static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, vmessserver_lsta
             return NULL;
         }
     }
-    /* Existing backends may receive final bytes; shutdown never recreates them. */
-    if (client->phase == kVmessServerPhaseClosing || ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(client_l))))
+    /* Closing this client must not recreate a backend from a nested callback. */
+    if (client->phase == kVmessServerPhaseClosing)
         return NULL;
     assert(addresscontextHasPort(target));
     line_t               *remote_l = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), lineGetWID(client_l));
@@ -161,11 +162,10 @@ static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, vmessserver_lsta
     if (client->response_paused)
     {
         remote->backend_pause_sent = true;
-        if (! lineCallWithRef(remote_l, tunnelNextUpStreamPause, t))
+        if (! lineCallWithRef(remote_l, tunnelNextUpStreamPause, t) || ! lineIsAlive(client_l) || client->tunnel != t ||
+            ! vmessserverUdpMember(t, client, remote_l))
             return NULL;
     }
-    if (! lineIsAlive(client_l) || client->tunnel != t || ! vmessserverUdpMember(t, client, remote_l))
-        return NULL;
     return remote_l;
 }
 
@@ -175,11 +175,10 @@ bool vmessserverStartUdpBranch(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls,
     ls->phase = kVmessServerPhaseUdpConnecting;
     lineRef(l);
     line_t *remote = getOrCreateRemote(t, l, ls, target);
-    bool    alive  = lineIsAlive(l) && ls->tunnel == t;
-    if (alive && remote == NULL)
+    if (remote == NULL && lineIsAlive(l) && ls->tunnel == t)
         vmessserverCloseLineBidirectional(t, l);
     lineUnref(l);
-    return alive && remote != NULL;
+    return remote != NULL;
 }
 
 bool vmessserverDeliverDecoded(tunnel_t *t, line_t *line, sbuf_t *payload)
@@ -193,10 +192,14 @@ bool vmessserverDeliverDecoded(tunnel_t *t, line_t *line, sbuf_t *payload)
     vmessserver_tstate_t *ts = tunnelGetState(t);
     if (ls->request.command == kVmessCmdTcp)
     {
+        line_t *service = ls->tcp_service_line;
+        assert(service != NULL);
         atomicAddU64(&ts->stats.rx_application_bytes, sbufGetLength(payload));
-        if (! lineCallWithRefWithBuf(line, tunnelNextUpStreamPayload, t, payload))
-            return false;
-        return ((vmessserver_lstate_t *) lineGetState(line, t))->tunnel == t;
+        lineRef(line);
+        discard lineCallWithRefWithBuf(service, tunnelNextUpStreamPayload, t, payload);
+        bool    active = lineIsAlive(line) && ls->tunnel == t && ! ls->next_finished;
+        lineUnref(line);
+        return active;
     }
     address_context_t target = {0};
     if (ls->packetaddr)
@@ -224,15 +227,14 @@ bool vmessserverDeliverDecoded(tunnel_t *t, line_t *line, sbuf_t *payload)
     lineRef(line);
     line_t *remote = getOrCreateRemote(t, line, ls, &target);
     addresscontextReset(&target);
-    if (! lineIsAlive(line) || ls->tunnel != t)
-    {
-        bufferpoolReuseBuffer(pool, payload);
-        lineUnref(line);
-        return false;
-    }
     if (remote == NULL)
     {
         bufferpoolReuseBuffer(pool, payload);
+        if (! lineIsAlive(line) || ls->tunnel != t)
+        {
+            lineUnref(line);
+            return false;
+        }
         /* Packetaddr drops only this destination/datagram; existing entries and
          * independent backend Init failures leave the carrier available. */
         bool packetaddr = ls->packetaddr;

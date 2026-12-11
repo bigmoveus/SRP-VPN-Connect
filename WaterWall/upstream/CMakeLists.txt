@@ -15,7 +15,7 @@ endif()
 set(CMAKE_UNITY_BUILD_BATCH_SIZE 500)
 
 project(Waterwall
-  VERSION 1.6.2
+  VERSION 1.6.3
   DESCRIPTION "A fast and secure VPN tunnel"
   HOMEPAGE_URL "https://github.com/radkesvat/waterwall"
   LANGUAGES C CXX
@@ -239,7 +239,6 @@ option(INCLUDE_LOGGER_TUNNEL            "link LoggerTunnel staticly to the core"
 option(INCLUDE_TCP_UDP_CONNECTOR        "link TcpUdpConnector staticly to the core"                                 TRUE)
 option(INCLUDE_TCPCONNECTOR             "link TcpConnector staticly to the core"                                    TRUE)
 option(INCLUDE_UDP_CONNECTOR            "link UdpConnector staticly to the core"                                    TRUE)
-option(INCLUDE_UDP_STATELESS_SOCKET     "link UdpStatelessSocket staticly to the core"                              TRUE)
 option(INCLUDE_UDP_OVER_TCP_CLIENT      "link UdpOverTcpClient staticly to the core"                                TRUE)
 option(INCLUDE_UDP_OVER_TCP_SERVER      "link UdpOverTcpServer staticly to the core"                                TRUE)
 option(INCLUDE_KCP_CLIENT               "link KcpClient staticly to the core"                                       TRUE)
@@ -280,8 +279,8 @@ option(INCLUDE_OBFUSCATOR_CLIENT        "link ObfuscatorClient staticly to the c
 option(INCLUDE_OBFUSCATOR_SERVER        "link ObfuscatorServer staticly to the core"                                TRUE)
 option(INCLUDE_ENCRYPTION_CLIENT        "link EncryptionClient staticly to the core"                                TRUE)
 option(INCLUDE_ENCRYPTION_SERVER        "link EncryptionServer staticly to the core"                                TRUE)
-option(INCLUDE_PRECONNECT_SERVER        "link PreConnectServer staticly to the core"                                FALSE)
-option(INCLUDE_PRECONNECT_CLIENT        "link PreConnectClient staticly to the core"                                FALSE)
+option(INCLUDE_PRECONNECT_SERVER        "link PreConnectServer staticly to the core"                                TRUE)
+option(INCLUDE_PRECONNECT_CLIENT        "link PreConnectClient staticly to the core"                                TRUE)
 option(INCLUDE_SOCKS_5_SERVER           "link Socks5Server staticly to the core"                                    TRUE)
 option(INCLUDE_REALITY_SERVER           "link RealityServer staticly to the core"                                   TRUE)
 option(INCLUDE_REALITY_CLIENT           "link RealityClient staticly to the core"                                   TRUE)
@@ -334,8 +333,7 @@ endif()
 
 if((INCLUDE_HTTP_PROXY_CLIENT OR INCLUDE_TCPCONNECTOR OR INCLUDE_UDP_CONNECTOR OR
     INCLUDE_SOCKS5_CLIENT OR INCLUDE_VLESS_CLIENT OR INCLUDE_TROJAN_CLIENT OR
-    INCLUDE_VMESS_CLIENT OR INCLUDE_ROUTER OR INCLUDE_CONNECTION_TO_PACKETS OR
-    INCLUDE_UDP_STATELESS_SOCKET) AND NOT INCLUDE_DOMAIN_RESOLVER)
+    INCLUDE_VMESS_CLIENT OR INCLUDE_ROUTER OR INCLUDE_CONNECTION_TO_PACKETS) AND NOT INCLUDE_DOMAIN_RESOLVER)
   message(STATUS "Forcing DomainResolver because connector/client/router tunnels use it internally")
   set(INCLUDE_DOMAIN_RESOLVER TRUE CACHE BOOL "link DomainResolver staticly to the core" FORCE)
 endif()
@@ -1002,14 +1000,6 @@ if(INCLUDE_WIREGUARD_SERVER)
   target_link_libraries(${WATERWALL_APPLICATION_TARGET} WireGuardServer)
 endif()
 
-#udp stateless socket
-if(INCLUDE_UDP_STATELESS_SOCKET)
-  target_compile_definitions(${WATERWALL_APPLICATION_TARGET} PUBLIC INCLUDE_UDP_STATELESS_SOCKET=1)
-  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tunnels/UdpStatelessSocket)
-  target_link_directories(${WATERWALL_APPLICATION_TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tunnels/UdpStatelessSocket)
-  target_link_libraries(${WATERWALL_APPLICATION_TARGET} UdpStatelessSocket)
-endif()
-
 #udp over tcp client
 if(INCLUDE_UDP_OVER_TCP_CLIENT)
   target_compile_definitions(${WATERWALL_APPLICATION_TARGET} PUBLIC INCLUDE_UDP_OVER_TCP_CLIENT=1)
@@ -1342,7 +1332,7 @@ if(INCLUDE_REVERSE_SERVER)
   target_link_libraries(${WATERWALL_APPLICATION_TARGET} ReverseServer)
 endif()
 
-if(INCLUDE_HEADER_SERVER OR INCLUDE_SOFT_IP_LIMITER)
+if(INCLUDE_HEADER_SERVER OR INCLUDE_SOFT_IP_LIMITER OR INCLUDE_PRECONNECT_SERVER)
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tunnels/Internals/NextInitGate)
 endif()
 
@@ -1405,16 +1395,16 @@ endif()
 #preconnect server
 if(INCLUDE_PRECONNECT_SERVER)
   target_compile_definitions(${WATERWALL_APPLICATION_TARGET} PUBLIC INCLUDE_PRECONNECT_SERVER=1)
-  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tunnels/server/preconnect)
-  target_link_directories(${WATERWALL_APPLICATION_TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tunnels/server/preconnect)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tunnels/PreConnectServer)
+  target_link_directories(${WATERWALL_APPLICATION_TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tunnels/PreConnectServer)
   target_link_libraries(${WATERWALL_APPLICATION_TARGET} PreConnectServer)
 endif()
 
 #preconnect client
 if(INCLUDE_PRECONNECT_CLIENT)
   target_compile_definitions(${WATERWALL_APPLICATION_TARGET} PUBLIC INCLUDE_PRECONNECT_CLIENT=1)
-  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tunnels/client/preconnect)
-  target_link_directories(${WATERWALL_APPLICATION_TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tunnels/client/preconnect)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tunnels/PreConnectClient)
+  target_link_directories(${WATERWALL_APPLICATION_TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tunnels/PreConnectClient)
   target_link_libraries(${WATERWALL_APPLICATION_TARGET} PreConnectClient)
 endif()
 

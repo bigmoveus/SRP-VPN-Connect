@@ -9,7 +9,7 @@ void tcpconnectorTunnelUpStreamFinish(tunnel_t *t, line_t *l)
     tcpconnector_lstate_t *ls = lineGetState(l, t);
     tcpconnector_tstate_t *ts = tunnelGetState(t);
 
-    if (UNLIKELY(ls->io == NULL || wioIsClosed(ls->io)))
+    if (UNLIKELY(wioIsClosed(ls->io)))
     {
         LOGF("TcpConnector: upstream finish reached an unavailable TCP socket");
         abortProgramNow(1);
@@ -33,8 +33,12 @@ void tcpconnectorTunnelUpStreamFinish(tunnel_t *t, line_t *l)
     linkqualityRecordTcpClose(&ls->quality, ls->io, 0);
     tcpconnectorFlushWriteQueue(ls);
 
+    const uint64_t max_discard_bytes =
+        lineIsFallback(l) || lineHasCloseLingerReason(l, kLineCloseLingerPeerWriteShutdown)
+            ? 0
+            : ts->linger_max_discard_bytes;
     if (! wioIsConnected(ls->io) || ! tcpAdapterShouldLingerOnClose(l, ts->linger_on_normal_close) ||
-        ! tcpAdapterBeginCloseLinger(ls->io, table))
+        ! tcpAdapterBeginCloseLinger(ls->io, table, max_discard_bytes))
         wioClose(ls->io);
 
     tcpconnectorLinestateDestroy(ls);

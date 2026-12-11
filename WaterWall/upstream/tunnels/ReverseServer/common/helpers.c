@@ -99,9 +99,9 @@ void reverseserverPumpClose(tunnel_t *t, line_t *line)
             settleCloseDrain(t, line, NULL);
             break;
         }
-        if (closeDrainTimeRemaining(&ls->close_drain) == 0 || ! wloopNormalDispatchAllowed(loop))
+        if (closeDrainTimeRemaining(&ls->close_drain) == 0)
         {
-            settleCloseDrain(t, line, "close drain deadline or worker admission ended");
+            settleCloseDrain(t, line, "close drain deadline ended");
             break;
         }
         if (ls->activation != NULL)
@@ -302,13 +302,14 @@ bool reverseserverRetainPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     return true;
 }
 
-/* Both halves enter and leave Paired together on their owner worker. */
+/* Both halves enter and leave Paired together on their owner worker. Once
+ * paired, neither half can match another line. */
 static bool pairIsActive(tunnel_t *t, line_t *u, line_t *d)
 {
     if (! lineIsAlive(u) || ! lineIsAlive(d))
         return false;
     reverseserver_lstate_t *user = lineGetState(u, t);
-    return user->phase == kReverseHalfPaired && user->d == d;
+    return user->phase == kReverseHalfPaired;
 }
 
 static void continueDrainAfterReplay(tunnel_t *t, line_t *line)

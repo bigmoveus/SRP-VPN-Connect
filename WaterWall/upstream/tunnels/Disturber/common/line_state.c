@@ -39,6 +39,7 @@ static void disturberDirectionLinestateInitialize(disturber_direction_lstate_t *
 
 void disturberLinestateInitialize(disturber_lstate_t *ls, const disturber_tstate_t *ts)
 {
+    ls->init_from_next = false;
     disturberDirectionLinestateInitialize(&ls->upstream, ts);
     disturberDirectionLinestateInitialize(&ls->downstream, ts);
 }
@@ -63,5 +64,5 @@ void disturberLinestateDestroy(line_t *l, disturber_lstate_t *ls)
         lineReuseBuffer(l, ls->downstream.held_payload);
         ls->downstream.held_payload = NULL;
     }
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(disturber_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

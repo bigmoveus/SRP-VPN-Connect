@@ -98,7 +98,7 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    if (! lineIsAlive(l) || ! tunnelIsActiveForLine(t, l))
+    if (! tunnelIsActiveForLine(t, l))
     {
         lineUnref(l);
         return;
@@ -112,12 +112,6 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             if (! httpclientTransportFeedHttp2Input(t, l, ls, leftover))
             {
                 failAndCloseD(t, l, ls);
-                lineUnref(l);
-                return;
-            }
-
-            if (! lineIsAlive(l))
-            {
                 lineUnref(l);
                 return;
             }
@@ -135,12 +129,6 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             lineUnref(l);
             return;
         }
-    }
-
-    if (! lineIsAlive(l))
-    {
-        lineUnref(l);
-        return;
     }
 
     /*
@@ -169,6 +157,11 @@ static void rejectInput(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);
+    if (ls->split_retiring)
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
     lineRef(l);
     const http_receive_result_t admitted = httpReceiveAdmit(&ls->receive, lineGetBufferPool(l), buf);
     if (admitted == kHttpReceiveRejected)
@@ -202,7 +195,7 @@ void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     while ((slice = httpReceiveNext(&ls->receive, lineGetBufferPool(l))) != NULL)
     {
         processPayload(t, l, slice);
-        if (! lineIsAlive(l) || ls->line == NULL || ! tunnelIsActiveForLine(t, l))
+        if (! lineIsAlive(l) || ls->line == NULL || ls->split_retiring)
         {
             lineUnref(l);
             return;
@@ -225,7 +218,7 @@ void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (ls->runtime_proto == kHttpClientRuntimeUpgradedRaw && ! httpclientTransportFinishCustomUpgrade(t, l, ls) &&
         lineIsAlive(l) && ls->line != NULL)
         rejectInput(t, l, ls);
-    if (lineIsAlive(l) && ls->line != NULL)
+    if (lineIsAlive(l))
         httpclientProgressClose(t, l, ls);
     lineUnref(l);
 }

@@ -357,6 +357,8 @@ static bool initializeNghttp2State(httpclient_tstate_t *ts)
         return false;
     }
 
+    httpclientTransportInitializeHttp2Callbacks(ts->cbs);
+
     if (nghttp2_option_new(&ts->ngoptions) != 0)
     {
         LOGF("HttpClient: nghttp2_option_new failed");
@@ -428,16 +430,16 @@ tunnel_t *httpclientTunnelCreate(node_t *node)
     t->fnPauseD   = &httpclientTunnelDownStreamPause;
     t->fnResumeD  = &httpclientTunnelDownStreamResume;
 
-    t->onDestroy = &httpclientTunnelDestroy;
-    t->onQuiesceRequest = httpclientTunnelOnQuiesceRequest;
+    t->onDestroy        = &httpclientTunnelDestroy;
     t->onWorkerStop     = httpclientTunnelOnWorkerStop;
 
     httpclient_tstate_t *ts       = tunnelGetState(t);
     const cJSON         *settings = node->node_settings_json;
 
     ts->worker_count  = getWorkersCount();
-    ts->carrier_heads = memoryAllocateZero(sizeof(*ts->carrier_heads) * ts->worker_count);
-    atomicStoreRelaxed(&ts->stopping, false);
+    ts->workers       = memoryAllocateZero(sizeof(*ts->workers) * ts->worker_count);
+    for (wid_t wid = 0; wid < ts->worker_count; ++wid)
+        list_init(&ts->workers[wid].split_closes);
 
     if (! checkJsonIsObjectAndHasChild(settings))
     {

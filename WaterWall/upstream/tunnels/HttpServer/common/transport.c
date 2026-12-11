@@ -493,8 +493,10 @@ static bool httpserverSendWebSocketControlFrame(tunnel_t *t, line_t *l, httpserv
     return httpserverSendRawDown(t, l, ls, buf);
 }
 
-static line_t *httpserverUpstreamTargetLine(httpserver_lstate_t *ls, line_t *fallback)
+line_t *httpserverUpstreamTargetLine(httpserver_lstate_t *ls, line_t *fallback)
 {
+    if (ls->line_role == kHttpServerLineWire)
+        return ls->service_line;
     if (ls->split_role == kHttpServerSplitRoleUpload && ls->split_main_line != NULL)
     {
         return ls->split_main_line;
@@ -525,31 +527,9 @@ static bool httpserverForwardUpstreamPayload(tunnel_t *t, line_t *l, httpserver_
         lineReuseBuffer(l, buf);
         return false;
     }
-    if (! lineCallWithRefWithBuf(target, tunnelNextUpStreamPayload, t, buf))
-        return false;
-    return lineIsAlive(l) && httpserverLinestateIsActive(ls) && httpserverUpstreamTargetLine(ls, l) == target;
-}
-
-static void httpserverForwardUpstreamFinish(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
-{
-    line_t *target = httpserverUpstreamTargetLine(ls, l);
-    if (! lineIsAlive(target))
-    {
-        return;
-    }
-
-    /*
-     * A split upload targets the created main line rather than l. Keep the
-     * finished marker on that target so splitCloseMain cannot send Finish twice.
-     */
-    httpserver_lstate_t *target_ls = lineGetState(target, t);
-    if (target_ls->next_finished)
-    {
-        return;
-    }
-    target_ls->next_finished = true;
-
-    tunnelNextUpStreamFinish(t, target);
+    discard lineCallWithRefWithBuf(target, tunnelNextUpStreamPayload, t, buf);
+    return lineIsAlive(l) && httpserverLinestateIsActive(ls) &&
+           (ls->next_finished || httpserverUpstreamTargetLine(ls, l) == target);
 }
 
 static const char *statusReasonPhrase(int status_code)
@@ -785,17 +765,18 @@ bool httpserverTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l)
 
 bool httpserverTransportSendHttp1ChunkedPayload(tunnel_t *t, line_t *l, sbuf_t *payload)
 {
+    buffer_pool_t       *pool = lineGetBufferPool(l);
     httpserver_lstate_t *ls = lineGetState(l, t);
     if (UNLIKELY(! httpserverCanSendDownstream(ls)))
     {
-        lineReuseBuffer(l, payload);
+        bufferpoolReuseBuffer(pool, payload);
         return false;
     }
 
     uint32_t payload_len = sbufGetLength(payload);
     if (payload_len == 0)
     {
-        lineReuseBuffer(l, payload);
+        bufferpoolReuseBuffer(pool, payload);
         return true;
     }
 
@@ -820,7 +801,7 @@ bool httpserverTransportSendHttp1ChunkedPayload(tunnel_t *t, line_t *l, sbuf_t *
     {
         if (! sendBytesDown(t, l, chunk_prefix, (uint32_t) prefix_len))
         {
-            lineReuseBuffer(l, payload);
+            bufferpoolReuseBuffer(pool, payload);
             return false;
         }
     }
@@ -1114,13 +1095,20 @@ static bool httpserverRefreshHttp2SourcePressure(tunnel_t *t, line_t *l, httpser
         // Prev's own Pause already holds next; its Resume checks this backlog first.
         return true;
     }
-    const bool alive =
-        pause ? lineCallWithRef(l, tunnelNextUpStreamPause, t) : lineCallWithRef(l, tunnelNextUpStreamResume, t);
-    return alive && httpserverCanSendDownstream(ls);
+    line_t *target = httpserverUpstreamTargetLine(ls, l);
+    if (pause)
+        discard lineCallWithRef(target, tunnelNextUpStreamPause, t);
+    else
+        discard lineCallWithRef(target, tunnelNextUpStreamResume, t);
+    return lineIsAlive(l) && httpserverCanSendDownstream(ls);
 }
 
 static bool sendNghttp2Outbound(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
+    /* A service Finish has detached and died. Its sibling wire notification
+     * waits until that close unwinds; input may still consume control frames. */
+    if (ls->line_role == kHttpServerLineWire && ls->split_close == kHttpServerSplitCloseResponse)
+        return true;
     if (UNLIKELY(! httpserverCanSendDownstream(ls)))
     {
         return false;
@@ -1216,6 +1204,16 @@ static h2_data_result_t httpserverSubmitNextHttp2Data(httpserver_lstate_t *ls)
     return result;
 }
 
+void httpserverTransportInitializeHttp2Callbacks(nghttp2_session_callbacks *callbacks)
+{
+    assert(callbacks != NULL);
+    nghttp2_session_callbacks_set_on_header_callback(callbacks, httpserverOnHeaderCallback);
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, httpserverOnDataChunkRecvCallback);
+    nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, httpserverOnFrameRecvCallback);
+    nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, httpserverOnStreamClosedCallback);
+    nghttp2_session_callbacks_set_on_frame_send_callback(callbacks, httpserverOnFrameSendCallback);
+}
+
 static bool httpserverTransportEnsureHttp2SessionInternal(tunnel_t *t, line_t *l, httpserver_lstate_t *ls,
                                                           bool flush_outbound)
 {
@@ -1226,12 +1224,6 @@ static bool httpserverTransportEnsureHttp2SessionInternal(tunnel_t *t, line_t *l
     }
 
     httpserver_tstate_t *ts = tunnelGetState(t);
-
-    nghttp2_session_callbacks_set_on_header_callback(ts->cbs, httpserverOnHeaderCallback);
-    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(ts->cbs, httpserverOnDataChunkRecvCallback);
-    nghttp2_session_callbacks_set_on_frame_recv_callback(ts->cbs, httpserverOnFrameRecvCallback);
-    nghttp2_session_callbacks_set_on_stream_close_callback(ts->cbs, httpserverOnStreamClosedCallback);
-    nghttp2_session_callbacks_set_on_frame_send_callback(ts->cbs, httpserverOnFrameSendCallback);
 
     if (nghttp2_session_server_new3(&ls->session, ts->cbs, ls, ts->ngoptions, NULL) != 0)
     {
@@ -1770,6 +1762,7 @@ bool httpserverTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpserver_ls
 bool httpserverTransportSendWebSocketData(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *payload,
                                           uint8_t opcode)
 {
+    buffer_pool_t *pool = lineGetBufferPool(l);
     if (payload == NULL)
     {
         return true;
@@ -1788,7 +1781,7 @@ bool httpserverTransportSendWebSocketData(tunnel_t *t, line_t *l, httpserver_lst
 
     if (! httpserverSendRawBytesDown(t, l, ls, header, (uint32_t) header_len))
     {
-        lineReuseBuffer(l, payload);
+        bufferpoolReuseBuffer(pool, payload);
         return false;
     }
 
@@ -1853,7 +1846,7 @@ bool httpserverTransportDrainWebSocketUp(tunnel_t *t, line_t *l, httpserver_lsta
                                                      payload == NULL ? 0 : sbufGetLength(payload));
         if (payload != NULL)
             lineReuseBuffer(l, payload);
-        if (! ok || ! lineIsAlive(l) || ! httpserverLinestateIsActive(ls))
+        if (! ok)
             return false;
         if (close)
             return true;
@@ -1997,7 +1990,7 @@ bool httpserverTransportFinishCustomUpgrade(tunnel_t *t, line_t *l, httpserver_l
         if (! httpserverTransportDrainRawUp(t, l, ls) || ! httpserverTransportFlushPendingDown(t, l, ls))
             return false;
     } while (bufferqueueGetEntryCount(&ls->split_pending_up) != 0);
-    if (ls->receive.draining)
+    if (ls->receive.draining || ls->line_role == kHttpServerLineWire)
         return true;
     assert(ls->split_role == kHttpServerSplitRoleNone);
     assert(! ls->prev_finished && ! ls->next_finished);
@@ -2019,6 +2012,7 @@ static bool drainUpEvents(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
         }
 
         lineRef(l);
+        contextSwitchLine(ctx, httpserverUpstreamTargetLine(ls, l));
         contextApplyOnNextTunnelU(ctx, t);
         contextDestroy(ctx);
 
@@ -2092,6 +2086,7 @@ static bool httpserverTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpse
 
 bool httpserverTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *buf)
 {
+    buffer_pool_t *pool = lineGetBufferPool(l);
     uint32_t       len = sbufGetLength(buf);
     const uint8_t *ptr = sbufGetRawPtr(buf);
 
@@ -2102,38 +2097,38 @@ bool httpserverTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpserver_lstate
         if (ret < 0)
         {
             LOGE("HttpServer: nghttp2_session_mem_recv2 failed (%zd)", ret);
-            lineReuseBuffer(l, buf);
+            bufferpoolReuseBuffer(pool, buf);
             return false;
         }
 
         if (ret == 0)
         {
             LOGE("HttpServer: nghttp2_session_mem_recv2 consumed 0 bytes");
-            lineReuseBuffer(l, buf);
+            bufferpoolReuseBuffer(pool, buf);
             return false;
         }
 
         if ((size_t) ret > feed_len)
         {
             LOGE("HttpServer: nghttp2_session_mem_recv2 consumed beyond feed size (%zd > %zu)", ret, feed_len);
-            lineReuseBuffer(l, buf);
+            bufferpoolReuseBuffer(pool, buf);
             return false;
         }
 
         ptr += (size_t) ret;
         len -= (uint32_t) ret;
-        /* Neighbor callbacks run only after nghttp2 has returned. A callback
-         * can retire the session, so validate before feeding another slice. */
-        if (! httpserverTransportDrainHttp2Received(t, l, ls) || ! lineIsAlive(l) || ! httpserverLinestateIsActive(ls))
+        /* Drain only after nghttp2 returns. Success preserves the carrier and
+         * its session across the drain's neighbor callbacks. */
+        if (! httpserverTransportDrainHttp2Received(t, l, ls))
         {
-            lineReuseBuffer(l, buf);
+            bufferpoolReuseBuffer(pool, buf);
             return false;
         }
         if (ls->websocket_close_received)
             break;
     }
 
-    lineReuseBuffer(l, buf);
+    bufferpoolReuseBuffer(pool, buf);
     return true;
 }
 
@@ -2392,7 +2387,7 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
             if (httpserverRequestEndReflectsFinish(ls))
             {
                 memoryFree(header_text);
-                httpserverForwardUpstreamFinish(t, l, ls);
+                httpserverSplitFinishRequest(t, ls->split_main_line);
                 return true;
             }
         }
@@ -2404,7 +2399,7 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
         if (httpserverRequestEndReflectsFinish(ls))
         {
             memoryFree(header_text);
-            httpserverForwardUpstreamFinish(t, l, ls);
+            httpserverSplitFinishRequest(t, ls->split_main_line);
             return true;
         }
     }
@@ -2428,7 +2423,7 @@ bool httpserverTransportDrainHttp1ChunkedRequestBody(tunnel_t *t, line_t *l, htt
         case kHttpChunkDone:
             ls->h1_request_finished = true;
             if (httpserverRequestEndReflectsFinish(ls))
-                httpserverForwardUpstreamFinish(t, l, ls);
+                httpserverSplitFinishRequest(t, ls->split_main_line);
             return true;
         case kHttpChunkData:
             if (! httpserverForwardUpstreamPayload(t, l, ls, body))
@@ -2450,7 +2445,7 @@ bool httpserverTransportDrainHttp1RequestBody(tunnel_t *t, line_t *l, httpserver
         if (ls->h1_body_mode == kHttpServerH1BodyNone && ls->h1_request_finished &&
             httpserverRequestEndReflectsFinish(ls))
         {
-            httpserverForwardUpstreamFinish(t, l, ls);
+            httpserverSplitFinishRequest(t, ls->split_main_line);
         }
         return true;
     }
@@ -2485,7 +2480,7 @@ bool httpserverTransportDrainHttp1RequestBody(tunnel_t *t, line_t *l, httpserver
         ls->h1_request_finished = true;
         if (httpserverRequestEndReflectsFinish(ls))
         {
-            httpserverForwardUpstreamFinish(t, l, ls);
+            httpserverSplitFinishRequest(t, ls->split_main_line);
         }
         return true;
     }
@@ -2504,6 +2499,12 @@ static void httpserverTransportCloseDirections(tunnel_t *t, line_t *l, httpserve
      */
     if (UNLIKELY(! httpserverLinestateIsActive(ls)))
     {
+        return;
+    }
+
+    if (ls->line_role == kHttpServerLineWire)
+    {
+        httpserverWireClose(t, l, close_prev);
         return;
     }
 

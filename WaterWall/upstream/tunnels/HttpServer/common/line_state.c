@@ -49,6 +49,17 @@ void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t 
 
 void httpserverLinestateDestroy(httpserver_lstate_t *ls)
 {
+    if (ls->split_entry.next != NULL)
+    {
+        list_del(&ls->split_entry);
+    }
+    if (ls->line_role == kHttpServerLineService)
+    {
+        assert(ls->wire_line == NULL && ls->service_line == NULL);
+        lineZeroState(ls, sizeof(*ls));
+        return;
+    }
+    assert(ls->service_line == NULL);
     httpserverCancelCloseDrain(ls);
     if (ls->session != NULL)
     {
@@ -64,5 +75,5 @@ void httpserverLinestateDestroy(httpserver_lstate_t *ls)
     bufferqueueDestroy(&ls->split_pending_up);
     contextqueueDestroy(&ls->events_up);
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

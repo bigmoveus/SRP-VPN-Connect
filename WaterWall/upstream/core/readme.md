@@ -237,6 +237,37 @@ Each logger object accepts:
 `log.path` is the base directory used to build log file paths. Waterwall creates
 this directory during startup if needed.
 
+All file loggers share one private writer thread, started lazily by the first
+queued file write. It is not a WaterWall worker and has no worker ID or event
+loop. Each logging worker uses a 64 KiB ring shared by all its file destinations;
+non-worker callers share a 256 KiB ring. Storage is allocated lazily and is
+bounded by the worker limit (at most about 16 MiB of ring storage). A disk
+stall delays all file sinks, not ordinary
+network-worker file submissions. Full rings drop records, with counts reported
+in the corresponding file. Records keep their order within each producer and
+destination, not necessarily across workers. Built-in file-only loggers format
+message arguments on the producer, but fill timestamp fields on the consumer.
+The consumer shares a local-clock sample across up to 64 records, using the same
+calendar date for timestamps and daily rotation. A stalled sink can delay
+timestamps beyond the original event time. Console and custom handlers retain
+caller-time timestamps, and already-formatted file writes retain their bytes.
+Changing a file path drains accepted records and
+temporarily refuses submissions to that destination.
+
+Console output remains synchronous. FATAL messages drain pending records and
+write through on the calling thread, flushing their destination even when
+ordinary file flushing is disabled. Explicit synchronization and shutdown can
+also wait for storage. If the writer cannot start, the caller falls back to a
+synchronous write. File open, write, flush and close failures are reported
+directly to stderr, at most once every five seconds per logger for ordinary
+failures (with a count of suppressed error events in the next report). A
+failed stream is closed; subsequent records can reopen it, but uncertain
+partial writes are not replayed. Failed FATAL writes bypass the rate limit
+and attempt the original diagnostic on stderr, even for file-only loggers.
+Neither this fallback nor file flushing guarantees delivery to broken or
+stalled storage. Pending non-FATAL records can be lost on immediate exit or
+a crash.
+
 Defaults:
 
 | Option | Default |
@@ -327,7 +358,7 @@ setting nobody chose. This applies to every field in the table, not only to
 | `ram-profile` | string or integer | `"server"` | Memory sizing profile for pools and profile-aware node defaults. A number must be a whole number in `0..6`; `0` and `1` are legacy aliases for the smallest profile. |
 | `mtu` | integer | `1500` | Construction-time default for per-node MTUs. Must be a whole number in `68..65535` - RFC 791's minimum IPv4 MTU up to what the field can hold. |
 | `splice` | boolean | `true` | Allow splice on eligible stream chains. `false` disables splice for every chain. Platform support and support from every node are still required; packet chains remain ineligible. |
-| `tcp-tune` | boolean | `true` on Linux; `false` otherwise | Best-effort core startup tuning that raises RAM-based TCP memory thresholds when `splice` is enabled. |
+| `tcp-tune` | boolean | `true` on Linux; `false` otherwise | Best-effort startup tuning for TCP socket-buffer limits and, with `splice` enabled, RAM-based TCP memory thresholds. |
 | `tcp-stack-receive-budget` | integer | By [RAM profile](#ram-profile) | Per-worker userspace TCP receive-window target. An explicit value takes precedence. Use `0` to disable adaptation or a whole byte count from `65536` to `1073741824`. |
 | `lwip-memory-budget` | integer | `536870912` (512 MiB) | Process-wide byte ceiling for growable userspace stack pools and charged retained packet storage. Accepts whole numbers from `1048576` to the smaller of the platform's `SIZE_MAX` and `9223372036854775807`. |
 | `lwip-max-tcp-flows` | integer | `655360` | Process-wide maximum TCP connection-state objects, including handshakes and closing connections. |
@@ -426,10 +457,18 @@ phase. The RAM-based `tcp_mem` tuning requires `splice` to be enabled as well.
 `try-enabling-bbr` remains independent. On other platforms, explicit `true` is
 accepted but performs no tuning.
 
-After runtime logging is ready and before loading node configurations, when both
-`tcp-tune` and `splice` are enabled, WaterWall tries to increase the system-wide
-`net.ipv4.tcp_mem` thresholds using total host physical RAM and the
-system page size. Setting `"splice": false` skips this step. With
+After runtime logging is ready and before loading node configurations, WaterWall
+checks each of `net.core.rmem_max`, `net.core.wmem_max`, `net.ipv4.tcp_rmem`,
+and `net.ipv4.tcp_wmem` when `tcp-tune` is enabled. If a maximum is below
+16 MiB, WaterWall sets the scalar to `16777216` bytes or the TCP triple to
+`4096 8388608 16777216` bytes, depending on the setting. The last number in
+each TCP triple is its maximum. WaterWall leaves any setting with a maximum
+of at least 16 MiB as it is and reads back each changed setting to verify it.
+These checks run with or without splice.
+
+When both `tcp-tune` and `splice` are enabled, WaterWall also tries to
+increase the system-wide `net.ipv4.tcp_mem` thresholds using total host
+physical RAM and the system page size. Setting `"splice": false` skips this step. With
 `unit = floor(floor(total_ram_bytes / page_size) / 40)`, the target is
 `3 * unit`, `4 * unit`, `6 * unit` pages. This preserves the `3:4:6` ratio:
 approximately 7.5% of RAM for leaving pressure mode, 10% for entering it,
@@ -455,7 +494,7 @@ startup. Successful writes change the live kernel settings and are not restored
 on exit. WaterWall does not persist them in `/etc/sysctl.conf`.
 
 RawSocket's separate tuning batch, controlled by `skip-sysctl`, tunes backlogs and
-other TCP parameters. The `tcp_mem` tuning belongs to the core `tcp-tune` phase.
+other TCP parameters.
 
 #### Userspace stack capacity (`lwip-*`)
 

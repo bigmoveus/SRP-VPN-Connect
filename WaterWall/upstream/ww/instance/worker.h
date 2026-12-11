@@ -43,8 +43,7 @@ typedef enum
 typedef struct worker_s
 {
 
-    // Thread-safe pool for managing WIO objects.
-    // functions like wloopPostEvent allocate WIO from target wid loop.
+    // Thread-safe pool for WIO records used by the event loop.
     threadsafe_generic_pool_t *wios_pool;
 
     /*
@@ -56,7 +55,7 @@ typedef struct worker_s
      * workerMessagesCloseAdmissionAndDetach() releases it, the detached
      * queue has exclusive shutdown-owner access and no later poster may touch
      * either detached pointer. Posting order is control_mutex, then the
-     * loop's normal-admission mutex, then custom_events_mutex.
+     * loop's custom_events_mutex.
      */
     wloop_t                *loop;          // Event loop associated with the worker.
     dns_resolver_t          dns_resolver;  // Worker-local async DNS resolver.
@@ -206,15 +205,16 @@ static inline wid_t getWID(void)
 }
 
 /**
- * @brief Close normal admission and request worker quiescence.
+ * @brief Request owner-worker quiescence at its next event-loop checkpoint.
  *
  * Advances the lifecycle to kWorkerLifecycleQuiesceRequested and wakes the
  * worker's event loop through its lifecycle-control path. Safe before the loop starts
  * running, safe while it is blocked in the poller, safe when the worker already
  * exited, and safe to repeat.
  *
- * The caller must not assume the worker quiesced when this returns; wait for
- * kWorkerLifecycleQuiesced before releasing external producers.
+ * The current owner turn and message admission remain active until the owner
+ * enters quiescence. Wait for kWorkerLifecycleQuiesced before releasing external
+ * producers or reclaiming resources.
  *
  * @param worker Pointer to the worker structure.
  * The boolean wrappers return false only when the request is unavailable. Use

@@ -4,22 +4,19 @@
 
 bool vmessclientAssociationAlive(tunnel_t *t, line_t *next_line, line_t *prev_line)
 {
-    /* A nested TCP exchange can retire our state while the line stays alive. */
-    if (! lineIsAlive(next_line) || ! lineIsAlive(prev_line) || ! tunnelIsActiveForLine(t, next_line))
+    if (! lineIsAlive(next_line))
         return false;
-    vmessclient_lstate_t *ls      = lineGetState(next_line, t);
-    vmessclient_lstate_t *prev_ls = lineGetState(prev_line, t);
-    return ls->phase != kVmessClientPhaseClosed && prev_ls->phase != kVmessClientPhaseClosed &&
-           (next_line == prev_line || (ls->application_line == prev_line && prev_ls->carrier_line == next_line));
+    /* UDP teardown kills the owned carrier before the interrupted dispatch
+     * resumes. TCP teardown can clear the slot on the live borrowed line. */
+    return next_line != prev_line ||
+           ((vmessclient_lstate_t *) lineGetState(next_line, t))->phase != kVmessClientPhaseClosed;
 }
 
 void vmessclientSendDueRequest(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVmessClientPhaseClosed || ls->closing || ls->request_sent ||
-        ! firstPayloadWindowIsDue(&ls->first_payload) ||
-        (ls->kind == kVmessClientLineKindUdpCarrier && ls->carrier_paused) ||
-        ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
+    if (ls->phase == kVmessClientPhaseClosed || ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) ||
+        (ls->kind == kVmessClientLineKindUdpCarrier && ls->carrier_paused))
         return;
     vmessclientTransmit(t, l);
 }
@@ -46,7 +43,7 @@ void vmessclientStartNext(tunnel_t *t, line_t *l, line_t *application)
     {
         vmessclient_lstate_t *ls   = lineGetState(l, t);
         wloop_t              *loop = getWorkerLoop(lineGetWID(l));
-        if (! ls->request_sent && wloopNormalDispatchAllowed(loop))
+        if (! ls->request_sent)
         {
             vmessclient_tstate_t *ts = tunnelGetState(t);
             firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
@@ -71,7 +68,7 @@ void vmessclientStartNext(tunnel_t *t, line_t *l, line_t *application)
 void vmessclientRefreshUpstreamPause(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVmessClientPhaseClosed || ls->closing || ls->kind == kVmessClientLineKindUdpApplication)
+    if (ls->phase == kVmessClientPhaseClosed || ls->kind == kVmessClientLineKindUdpApplication)
         return;
 
     const buffer_budget_cost_t usage = bufferbudgetGetUsage(&ls->upstream_budget);
@@ -107,7 +104,7 @@ void vmessclientRefreshUpstreamPause(tunnel_t *t, line_t *l)
 void vmessclientRefreshDownstreamPause(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVmessClientPhaseClosed || ls->closing || ls->kind == kVmessClientLineKindUdpApplication)
+    if (ls->phase == kVmessClientPhaseClosed || ls->kind == kVmessClientLineKindUdpApplication)
         return;
 
     const buffer_budget_cost_t usage = bufferbudgetGetUsage(&ls->downstream_budget);
@@ -149,7 +146,8 @@ void vmessclientOnNextEstablished(tunnel_t *t, line_t *l, vmessclient_lstate_t *
 void vmessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVmessClientPhaseClosed || ls->kind == kVmessClientLineKindUdpApplication)
+    assert(ls->kind != kVmessClientLineKindUdpApplication);
+    if (ls->phase == kVmessClientPhaseClosed)
         return;
     if (ls->kind == kVmessClientLineKindDirect)
     {
@@ -181,7 +179,7 @@ void vmessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 void vmessclientTransmit(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVmessClientPhaseClosed || ls->closing || ls->transmitting ||
+    if (ls->phase == kVmessClientPhaseClosed || ls->transmitting ||
         (ls->kind == kVmessClientLineKindDirect ? ls->next_paused : ls->carrier_paused))
         return;
     line_t *application = ls->kind == kVmessClientLineKindUdpCarrier ? ls->application_line : l;
@@ -198,7 +196,10 @@ void vmessclientTransmit(tunnel_t *t, line_t *l)
             ls->transmit_head = bufferqueuePopFrontReserved(&ls->pending_up, &ls->transmit_reservation);
         bool header_only = ls->transmit_head == NULL;
         if (header_only && (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload)))
+        {
+            ls->transmitting = false;
             break;
+        }
         size_t available = header_only ? 0 : sbufGetLength(ls->transmit_head);
         size_t take =
             ls->kind == kVmessClientLineKindUdpCarrier ? available : min(available, (size_t) kVmessClientTcpRecordSize);

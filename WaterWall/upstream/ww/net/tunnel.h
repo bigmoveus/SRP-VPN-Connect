@@ -75,6 +75,22 @@ typedef bool (*TunnelSolvedTopologyFn)(tunnel_t *, tunnel_chain_t *chain);
 typedef void (*TunnelFlowRoutineInit)(tunnel_t *, line_t *line);
 typedef void (*TunnelFlowRoutinePayload)(tunnel_t *, line_t *line, sbuf_t *payload);
 typedef void (*TunnelFlowRoutineEst)(tunnel_t *, line_t *line);
+/*
+ * Finish closes the sender's direction: never reflect any callback on that line.
+ * A borrower must deliver an owed owner-facing Finish on the exact normal line
+ * before returning, without waiting for credit, a timer, ACK or a later pump.
+ * Its creator must make that line logically dead before its close returns.
+ * If the owner originated Finish, it may destroy the line when that originating
+ * frame unwinds; a borrower must not reflect Finish to force earlier death.
+ * Future protocol work needs an independent line/session chosen before Init.
+ *
+ * Publish group retirement and detach associations before calling out. Defer a
+ * distinct sibling notification if it can reenter the original active close;
+ * this never defers the exact line's owner-facing obligation. Refusal, cancel
+ * and shutdown must settle that notification without reviving the association.
+ * Packet lines remain chain-owned. See Part 2, "Synchronous normal-line Finish"
+ * and "Sibling notifications during Finish".
+ */
 typedef void (*TunnelFlowRoutineFin)(tunnel_t *, line_t *line);
 /*
  * Pause/Resume are repeatable advisory notifications, not counted holds or a
@@ -566,14 +582,14 @@ static uint32_t tunnelGetCorrectAlignedStateSize(uint32_t size)
  * @param size Size to be aligned.
  * @return uint32_t Correctly aligned line state size.
  */
-static uint32_t tunnelGetCorrectAlignedLineStateSize(uint32_t size)
+static uint32_t tunnelGetCorrectAlignedLineStateSize(size_t size)
 {
     uint32_t   aligned_size = 0;
-    const bool valid        = tunnelTryAlignLineStateSize((size_t) size, &aligned_size);
+    const bool valid        = tunnelTryAlignLineStateSize(size, &aligned_size);
     assert(valid);
     if (UNLIKELY(! valid))
     {
-        printError("tunnelGetCorrectAlignedLineStateSize: line state size %u alignment overflow", (unsigned int) size);
+        printError("tunnelGetCorrectAlignedLineStateSize: line state size %zu alignment overflow", size);
         abortProgramNow(1);
     }
     return aligned_size;
@@ -601,6 +617,8 @@ static inline bool tunnelIsActiveForLine(const tunnel_t *t, const line_t *line)
  * buffers, timers, tasks, references and other cleanup obligations, then zero
  * the entire aligned lstate_size region. Debug builds assert every byte is zero
  * before clearing the bit. Bypass does not perform cleanup or deliver Finish.
+ * It retires local state without killing the line, so logical life alone cannot
+ * prove local validity to an already-running caller.
  * Line owners, endpoints, and nodes still needed for routing or flow control
  * must remain active. Already-running callbacks are not canceled by this call.
  * On a worker packet line, bypass applies to all packets using that line.

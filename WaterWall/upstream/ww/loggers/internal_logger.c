@@ -1,4 +1,5 @@
 #include "internal_logger.h"
+#include "wlog_internal.h"
 
 struct logger_s;
 static logger_t *internal_logger = NULL;
@@ -31,13 +32,12 @@ static void internalLoggerHandleOnlyStdStream(int loglevel, const char *buf, int
 static void internalLoggerHandleWithStdStream(int loglevel, const char *buf, int len)
 {
     internalLoggerHandleOnlyStdStream(loglevel, buf, len);
-    loggerWrite(internal_logger, buf, len);
+    loggerWriteWithLevel(internal_logger, loglevel, buf, len);
 }
 
 static void internalLoggerHandle(int loglevel, const char *buf, int len)
 {
-    discard loglevel;
-    loggerWrite(internal_logger, buf, len);
+    loggerWriteWithLevel(internal_logger, loglevel, buf, len);
 }
 
 logger_t *getInternalLogger(void)
@@ -59,12 +59,12 @@ logger_t *createInternalLogger(const char *log_file, bool console)
     {
         return NULL;
     }
-    bool path_accepted = ((log_file != NULL) && loggerSetFile(logger, log_file)) != 0;
+    bool path_accepted = loggerSetFile(logger, log_file);
     if (console)
     {
         if (path_accepted)
         {
-            loggerSetHandler(logger, internalLoggerHandleWithStdStream);
+            loggerSetBuiltinFileHandler(logger, internalLoggerHandleWithStdStream, true);
         }
         else
         {
@@ -74,7 +74,7 @@ logger_t *createInternalLogger(const char *log_file, bool console)
     }
     else if (path_accepted)
     {
-        loggerSetHandler(logger, internalLoggerHandle);
+        loggerSetBuiltinFileHandler(logger, internalLoggerHandle, false);
     }
 
     internal_logger = logger;

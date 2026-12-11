@@ -11,6 +11,8 @@ void halfduplexserverLinestateInitialize(halfduplexserver_lstate_t *ls)
 void halfduplexserverLinestateDestroy(halfduplexserver_lstate_t *ls)
 {
     assert(ls->buffering == NULL);
+    if (wloopDeferPending(&ls->close_deferred))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->close_deferred);
     closeDrainEnd(&ls->close_drain);
     sbuf_t *initial     = ls->startup_initial;
     ls->startup_initial = NULL;
@@ -18,5 +20,5 @@ void halfduplexserverLinestateDestroy(halfduplexserver_lstate_t *ls)
         bufferpoolReuseBuffer(ls->startup_pool, initial);
     bufferqueueDestroy(&ls->startup_pending);
     bufferbudgetAssertEmpty(&ls->startup_budget);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(halfduplexserver_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

@@ -29,6 +29,7 @@
 #define IO_ARRAY_INIT_SIZE            1024
 #define CUSTOM_EVENT_QUEUE_INIT_SIZE  16
 #define CUSTOM_EVENT_DRAIN_BATCH_SIZE 32
+#define DEFERRED_DRAIN_BATCH_SIZE     64
 
 #define EVENTFDS_READ_INDEX  0
 #define EVENTFDS_WRITE_INDEX 1
@@ -38,8 +39,11 @@ static void __wtimer_del(wtimer_t *timer);
 static void wtimerQuiesce(wtimer_t *timer);
 static void wtimerFreeAllocation(wtimer_t *timer);
 static void wioReleaseNoCloseNow(wio_t *io);
+static void eventFDCloseCB(wio_t *io);
 
 static thread_local wloop_t *normal_callback_loop;
+static thread_local unsigned callback_root_depth;
+static thread_local bool     processing_events;
 
 static wloop_status_e wloopLoadStatus(const wloop_t *loop)
 {
@@ -58,38 +62,32 @@ bool wloopCurrentThreadInNormalCallback(wloop_t *loop)
 
 bool wloopInvokeNormalCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context)
 {
-    if (loop == NULL || cb == NULL)
+    assert(loop != NULL && cb != NULL);
+
+    if (! loop->normal_admission_open)
     {
         return false;
     }
 
-    const bool inherited = normal_callback_loop == loop;
-    if (! inherited)
-    {
-        if (! wloopNormalAdmissionBegin(loop))
-        {
-            return false;
-        }
-        wloopNormalAdmissionEnd(loop);
-    }
-
     wloop_t *previous_loop = normal_callback_loop;
     normal_callback_loop   = loop;
+    ++callback_root_depth;
     cb(context);
+    --callback_root_depth;
     normal_callback_loop = previous_loop;
     return true;
 }
 
 void wloopInvokeControlCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context)
 {
-    if (loop == NULL || cb == NULL)
-    {
-        return;
-    }
+    assert(loop != NULL && cb != NULL);
+    discard loop;
 
     wloop_t *previous_loop = normal_callback_loop;
     normal_callback_loop   = NULL;
+    ++callback_root_depth;
     cb(context);
+    --callback_root_depth;
     normal_callback_loop = previous_loop;
 }
 
@@ -125,7 +123,8 @@ static void wloopWriteCallbackRoot(void *context)
 
 bool wloopInvokeWriteCallback(wio_t *io, wwrite_cb cb)
 {
-    if (io == NULL || cb == NULL)
+    assert(io != NULL);
+    if (cb == NULL)
     {
         return false;
     }
@@ -134,31 +133,113 @@ bool wloopInvokeWriteCallback(wio_t *io, wwrite_cb cb)
     return wloopInvokeNormalCallback(io->loop, wloopWriteCallbackRoot, &context);
 }
 
-bool wloopNormalDispatchAllowed(wloop_t *loop)
+static bool wloopNormalDispatchAllowed(wloop_t *loop)
 {
-    return loop != NULL && atomicLoadExplicit(&loop->normal_admission_open, memory_order_relaxed) &&
-           ! atomicLoadExplicit(&loop->stop_requested, memory_order_relaxed);
+    return LIKELY(loop->normal_admission_open && ! atomicLoadExplicit(&loop->stop_requested, memory_order_relaxed));
 }
 
-bool wloopNormalAdmissionBegin(wloop_t *loop)
+bool wloopIsQuiescing(const wloop_t *loop)
 {
-    if (loop == NULL)
-    {
-        return false;
-    }
+    assert(loop != NULL);
+    return ! loop->normal_admission_open;
+}
 
-    mutexLock(&loop->normal_admission_mutex);
-    if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
+static void wloopCloseNormalWork(wloop_t *loop)
+{
+    // Complete or reject worker-message transactions before closing their raw
+    // wake channel, so ordinary quiescence cannot appear as a failed enqueue.
+    if (loop->message_owner != NULL)
+        workerMessagesCloseAdmission(loop->message_owner);
+    mutexLock(&loop->custom_events_mutex);
+    loop->normal_admission_open = false;
+    mutexUnlock(&loop->custom_events_mutex);
+}
+
+void wloopBeginQuiesce(wloop_t *loop)
+{
+    assert(loop != NULL && ! processing_events && callback_root_depth == 0);
+    wloopCloseNormalWork(loop);
+}
+
+static void wloopRequireDeferredOwner(const wloop_t *loop, const char *operation)
+{
+    const bool on_owner = loop->worker_owned
+                              ? currentThreadOwnsWorker((wid_t) loop->wid)
+                              : atomicLoadExplicit(&loop->deferred_owner_tid, memory_order_relaxed) == getTID();
+    if (UNLIKELY(! on_owner))
     {
-        mutexUnlock(&loop->normal_admission_mutex);
-        return false;
+        LOGF("%s called outside the owner thread (loop wid %ld, caller tid %ld)", operation, loop->wid, getTID());
+        abortProgramNow(1);
     }
+}
+
+bool wloopDefer(wloop_t *loop, wloop_deferred_t *item, WLoopDeferredFn run, void *userdata)
+{
+    assert(loop != NULL && item != NULL && run != NULL);
+    wloopRequireDeferredOwner(loop, __func__);
+    if (! loop->normal_admission_open || item->loop != NULL)
+        return false;
+    item->loop     = loop;
+    item->run      = run;
+    item->userdata = userdata;
+    list_add_tail(&item->node, &loop->deferred);
+    ++loop->nactives;
     return true;
 }
 
-void wloopNormalAdmissionEnd(wloop_t *loop)
+static void wloopDeferredUnlink(wloop_t *loop, wloop_deferred_t *item)
 {
-    mutexUnlock(&loop->normal_admission_mutex);
+    assert(item->loop == loop && loop->nactives != 0);
+    list_del(&item->node);
+    *item = (wloop_deferred_t) {0};
+    --loop->nactives;
+}
+
+bool wloopDeferCancel(wloop_t *loop, wloop_deferred_t *item)
+{
+    assert(loop != NULL && item != NULL);
+    wloopRequireDeferredOwner(loop, __func__);
+    if (item->loop != loop)
+        return false;
+    wloopDeferredUnlink(loop, item);
+    return true;
+}
+
+static void wloopDiscardDeferred(wloop_t *loop)
+{
+    while (! list_empty(&loop->deferred_ready))
+        wloopDeferredUnlink(loop, list_first_entry(&loop->deferred_ready, wloop_deferred_t, node));
+    while (! list_empty(&loop->deferred))
+        wloopDeferredUnlink(loop, list_first_entry(&loop->deferred, wloop_deferred_t, node));
+}
+
+static void wloopDeferredCallbackRoot(void *context)
+{
+    wloop_deferred_t *item     = context;
+    WLoopDeferredFn   run      = item->run;
+    void             *userdata = item->userdata;
+    wloopDeferredUnlink(item->loop, item);
+    // The owner may free or requeue the record during the callback.
+    run(userdata);
+}
+
+static int wloopProcessDeferred(wloop_t *loop, bool had_wake_reader)
+{
+    int ncbs = 0;
+    for (;;)
+    {
+        // Check before taking another record, including after the last callback in a batch.
+        if (UNLIKELY(had_wake_reader && ! loop->wake_reader_registered))
+            return kWLoopRunErrorBackend;
+        if (ncbs == DEFERRED_DRAIN_BATCH_SIZE || list_empty(&loop->deferred_ready))
+            return ncbs;
+
+        wloop_deferred_t *item = list_first_entry(&loop->deferred_ready, wloop_deferred_t, node);
+        // A refused callback leaves its record linked for cancellation or cleanup.
+        if (UNLIKELY(! wloopInvokeNormalCallback(loop, wloopDeferredCallbackRoot, item)))
+            return ncbs;
+        ++ncbs;
+    }
 }
 
 #ifdef WATERWALL_WLOOP_TEST_HOOKS
@@ -379,30 +460,13 @@ static int wloopProcessPendings(wloop_t *loop)
             next = cur->pending_next;
             if (cur->pending && cur->loop == loop)
             {
-                if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
-                {
-                    wloopReleasePending(cur, true);
-                    cur = next;
-                    continue;
-                }
                 /* Reset cancels the old expiration, not dispatch's lifetime reference. */
                 bool reset_timer = (cur->event_type & WEVENT_TYPE_TIMER) != 0 && ((wtimer_t *) cur)->pending_reset;
                 if (cur->active && cur->cb && ! reset_timer)
                 {
-                    if (wloopRunNormalEventCallback(loop, cur))
+                    if (LIKELY(wloopRunNormalEventCallback(loop, cur)))
                     {
                         ++ncbs;
-                    }
-                    else
-                    {
-                        /* Admission can close after the fast check above but
-                         * before the callback root takes the admission mutex.
-                         * Preserve the same cancellation semantics as the
-                         * already-closed path, especially for owner-retained
-                         * one-shot timers and IOCP completions. */
-                        wloopReleasePending(cur, true);
-                        cur = next;
-                        continue;
                     }
                 }
                 wloopReleasePending(cur, false);
@@ -415,9 +479,46 @@ static int wloopProcessPendings(wloop_t *loop)
     return ncbs;
 }
 
-// wloopProcessIOS -> wloopProcessTimers -> wloopProcessIdles -> wloopProcessPendings
-int wloopProcessEvents(wloop_t *loop, int timeout_ms)
+static void wloopCancelPendings(wloop_t *loop)
 {
+    for (int i = WEVENT_PRIORITY_SIZE - 1; i >= 0; --i)
+    {
+        wevent_t *event = loop->pendings[i];
+        while (event != NULL)
+        {
+            wevent_t *next = event->pending_next;
+            if (event->pending && event->loop == loop)
+                wloopReleasePending(event, true);
+            event = next;
+        }
+        loop->pendings[i] = NULL;
+    }
+    loop->npendings = 0;
+}
+
+// wloopProcessIOS -> wloopProcessTimers -> wloopProcessIdles -> wloopProcessPendings
+static int wloopProcessEventsIteration(wloop_t *loop, int timeout_ms, bool idle_exit)
+{
+    // These are the only two stop-request observations during normal dispatch.
+    // Once the post-poll checkpoint passes, the entire finite turn is admitted.
+    if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
+    {
+        wloopCloseNormalWork(loop);
+        wloopCancelPendings(loop);
+        return 0;
+    }
+    // A continuous run may quit idle only after this pre-poll checkpoint.
+    if (idle_exit)
+        return 0;
+
+    const bool paused          = wloopLoadStatus(loop) == WLOOP_STATUS_PAUSE;
+    const bool had_wake_reader = loop->wake_reader_registered;
+    // Capture only work present before polling. Cancellations can unlink either
+    // list; new work cannot extend the current snapshot.
+    if (list_empty(&loop->deferred_ready))
+        list_splice_init(&loop->deferred, &loop->deferred_ready);
+    if (! list_empty(&loop->deferred_ready))
+        timeout_ms = 0;
     // ios -> timers -> idles
     int nios, ntimers, nidles;
     nios = ntimers = nidles = 0;
@@ -444,26 +545,33 @@ int wloopProcessEvents(wloop_t *loop, int timeout_ms)
         blocktime_ms = min(blocktime_ms, timeout_ms);
     }
 
-    if (wloopHasPollWork(loop))
+    if (paused)
+    {
+        wwSleepMS(WLOOP_PAUSE_TIME);
+    }
+    else if (wloopHasPollWork(loop))
     {
         nios = wloopProcessIOS(loop, blocktime_ms);
-        if (nios < 0)
+        if (UNLIKELY(nios < 0))
         {
             return kWLoopRunErrorBackend;
         }
     }
-    else
+    else if (blocktime_ms > 0)
     {
         wwSleepMS((unsigned int) blocktime_ms);
     }
     wloopUpdateTime(loop);
-    if (wloopLoadStatus(loop) == WLOOP_STATUS_STOP || UNLIKELY(! wloopNormalDispatchAllowed(loop)))
+    if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
     {
-        discard wloopProcessPendings(loop);
+        wloopCloseNormalWork(loop);
+        wloopCancelPendings(loop);
         return 0;
     }
+    if (paused || wloopLoadStatus(loop) == WLOOP_STATUS_STOP)
+        return 0;
 
-    if (loop->ntimers && LIKELY(wloopNormalDispatchAllowed(loop)))
+    if (loop->ntimers)
     {
         ntimers = wloopProcessTimers(loop);
     }
@@ -471,12 +579,16 @@ int wloopProcessEvents(wloop_t *loop, int timeout_ms)
     uint32_t npendings = loop->npendings;
     if (npendings == 0)
     {
-        if (loop->nidles && LIKELY(wloopNormalDispatchAllowed(loop)))
+        if (loop->nidles)
         {
             nidles = wloopProcessIdles(loop);
         }
     }
-    int ncbs = wloopProcessPendings(loop);
+    const int pending_cbs  = wloopProcessPendings(loop);
+    const int deferred_cbs = wloopProcessDeferred(loop, had_wake_reader);
+    if (UNLIKELY(deferred_cbs < 0))
+        return deferred_cbs;
+    const int ncbs = pending_cbs + deferred_cbs;
     printd("blocktime=%d nios=%d/%u ntimers=%d/%u nidles=%d/%u nactives=%d npendings=%d ncbs=%d\n",
            blocktime_ms,
            nios,
@@ -490,6 +602,15 @@ int wloopProcessEvents(wloop_t *loop, int timeout_ms)
            ncbs);
     discard nios;
     return ncbs;
+}
+
+static int wloopProcessEventsOnOwner(wloop_t *loop, int timeout_ms, bool idle_exit)
+{
+    assert(! processing_events && callback_root_depth == 0);
+    processing_events = true;
+    int result        = wloopProcessEventsIteration(loop, timeout_ms, idle_exit);
+    processing_events = false;
+    return result;
 }
 
 static void wloopStatTimerCallBack(wtimer_t *timer)
@@ -534,6 +655,12 @@ static void eventFDReadCB(wio_t *io, sbuf_t *buf)
     }
 #endif
 
+    wloopDispatchWakeup(loop);
+    bufferpoolReuseBuffer(loop->bufpool, buf);
+}
+
+void wloopDispatchWakeup(wloop_t *loop)
+{
     mutexLock(&loop->custom_events_mutex);
     // Clearing this before taking the bounded snapshot lets a concurrent or
     // recursive post arm the next wake without extending the current batch.
@@ -580,13 +707,10 @@ static void eventFDReadCB(wio_t *io, sbuf_t *buf)
         const size_t wanted      = min(normal_remaining, ARRAY_SIZE(batch));
 
         mutexLock(&loop->custom_events_mutex);
-        if (LIKELY(wloopNormalDispatchAllowed(loop)))
+        while (batch_count < wanted && ! event_queue_empty(&loop->custom_events))
         {
-            while (batch_count < wanted && ! event_queue_empty(&loop->custom_events))
-            {
-                batch[batch_count++] = *event_queue_front(&loop->custom_events);
-                event_queue_pop_front(&loop->custom_events);
-            }
+            batch[batch_count++] = *event_queue_front(&loop->custom_events);
+            event_queue_pop_front(&loop->custom_events);
         }
         mutexUnlock(&loop->custom_events_mutex);
 
@@ -599,19 +723,13 @@ static void eventFDReadCB(wio_t *io, sbuf_t *buf)
         {
             // Do not hold custom_events_mutex across callbacks: a callback may
             // post more work, which belongs to the separately armed next wake.
-            // Each copied event remains an independent normal root; if an
-            // earlier callback closes admission, discard the unstarted suffix.
-            if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
-            {
-                break;
-            }
+            // The captured batch belongs to this admitted turn.
             if (batch[i].cb)
             {
                 discard wloopRunNormalEventCallback(loop, &batch[i]);
             }
         }
     }
-    bufferpoolReuseBuffer(io->loop->bufpool, buf);
 }
 
 bool wloopIOIsControl(const wio_t *io)
@@ -677,6 +795,7 @@ static void wloopCloseUnregisteredEventFDS(wloop_t *loop)
     SAFE_CLOSESOCKET(loop->eventfds[EVENTFDS_READ_INDEX]);
     SAFE_CLOSESOCKET(loop->eventfds[EVENTFDS_WRITE_INDEX]);
 #endif
+    loop->wakeup_pending = false;
 }
 
 static int wloopCreateEventFDS(wloop_t *loop)
@@ -737,55 +856,96 @@ static int wloopCreateEventFDS(wloop_t *loop)
     }
 #endif
 
-    const int read_fd               = loop->eventfds[EVENTFDS_READ_INDEX];
-    bool      registration_rejected = read_fd < 0 || read_fd > WIO_MAX_FD;
-#ifdef WATERWALL_WLOOP_TEST_HOOKS
-    if (s_wloop_test_reject_next_wake_registration)
-    {
-        s_wloop_test_reject_next_wake_registration = false;
-        registration_rejected                      = true;
-    }
-#endif
-    if (UNLIKELY(registration_rejected))
+    const int read_fd = loop->eventfds[EVENTFDS_READ_INDEX];
+    if (UNLIKELY(read_fd < 0 || read_fd > WIO_MAX_FD))
     {
         wloge("wake read descriptor %d cannot be registered", read_fd);
         wloopCloseUnregisteredEventFDS(loop);
         return -1;
     }
 
-    wio_t *io = wRead(loop, read_fd, eventFDReadCB);
-    if (UNLIKELY(io == NULL))
-    {
-        loop->eventfds[EVENTFDS_READ_INDEX] = -1;
-#if defined(OS_UNIX) && HAVE_EVENTFD
-        loop->eventfds[EVENTFDS_WRITE_INDEX] = -1;
-#elif defined(OS_UNIX) && HAVE_PIPE
-        SAFE_CLOSE(loop->eventfds[EVENTFDS_WRITE_INDEX]);
-#else
-        SAFE_CLOSESOCKET(loop->eventfds[EVENTFDS_WRITE_INDEX]);
-#endif
-        return -1;
-    }
-    io->priority = WEVENT_HIGH_PRIORITY;
-    ++loop->intern_nevents;
     return 0;
 }
 
-static void wloopDestroyEventFDS(wloop_t *loop)
+static bool wloopHasWakePools(const wloop_t *loop)
 {
-#if defined(OS_UNIX) && HAVE_EVENTFD
-    // The read-side wio owns and already closed the shared eventfd.
-    loop->eventfds[0] = loop->eventfds[1] = -1;
-#elif defined(OS_UNIX) && HAVE_PIPE
-    // The read-side wio owns its descriptor; only close the separate writer.
-    loop->eventfds[0] = -1;
-    SAFE_CLOSE(loop->eventfds[1]);
-#else
-    // Avoid duplicating the read-side close performed by wio cleanup.
-    loop->eventfds[EVENTFDS_READ_INDEX] = -1;
-    SAFE_CLOSESOCKET(loop->eventfds[EVENTFDS_WRITE_INDEX]);
+    return loop->bufpool != NULL && GSTATE.flag_initialized && GSTATE.shortcut_wios_pools != NULL && loop->wid >= 0 &&
+           loop->wid < getWorkersCount() && GSTATE.shortcut_wios_pools[loop->wid] != NULL;
+}
+
+static bool wloopEnsureWakeDescriptorsLocked(wloop_t *loop)
+{
+    return loop->eventfds[EVENTFDS_WRITE_INDEX] != -1 ||
+           (loop->control_admission_open && wloopHasWakePools(loop) && wloopCreateEventFDS(loop) == 0);
+}
+
+// The queue lock serializes pre-dispatch wake construction and the dispatch
+// handoff. Runtime loops prepare before handing off to any producer.
+static bool wloopPrepareWakeupLocked(wloop_t *loop)
+{
+    if (loop->wake_reader_registered)
+    {
+        return true;
+    }
+    if (! loop->control_admission_open || ! wloopEnsureWakeDescriptorsLocked(loop))
+    {
+        return false;
+    }
+
+    const int read_fd = loop->eventfds[EVENTFDS_READ_INDEX];
+#ifdef WATERWALL_WLOOP_TEST_HOOKS
+    if (s_wloop_test_reject_next_wake_registration)
+    {
+        s_wloop_test_reject_next_wake_registration = false;
+        wloge("wake read descriptor %d cannot be registered", read_fd);
+        wloopCloseUnregisteredEventFDS(loop);
+        return false;
+    }
 #endif
-    loop->wakeup_pending = false;
+
+    wio_t *io = wioGet(loop, read_fd);
+    if (UNLIKELY(io == NULL))
+    {
+        wloopCloseUnregisteredEventFDS(loop);
+        return false;
+    }
+
+    io->read_cb = eventFDReadCB;
+    if (UNLIKELY(wioRead(io) != 0))
+    {
+        // The backend closed the read side. Its WIO remains in the loop's inventory.
+        loop->eventfds[EVENTFDS_READ_INDEX] = -1;
+        wloopCloseUnregisteredEventFDS(loop);
+        return false;
+    }
+    io->close_cb                 = eventFDCloseCB;
+    io->priority = WEVENT_HIGH_PRIORITY;
+    loop->wake_reader_registered = true;
+    ++loop->intern_nevents;
+    return true;
+}
+
+bool wloopPrepareWakeup(wloop_t *loop)
+{
+    assert(loop != NULL);
+
+    mutexLock(&loop->custom_events_mutex);
+    const bool ready = ! loop->dispatch_started && wloopPrepareWakeupLocked(loop);
+    mutexUnlock(&loop->custom_events_mutex);
+    return ready;
+}
+
+static void eventFDCloseCB(wio_t *io)
+{
+    wloop_t *loop = io->loop;
+    mutexLock(&loop->custom_events_mutex);
+    assert(wloopIOIsControl(io));
+    // The closing WIO owns the read descriptor.
+    loop->eventfds[EVENTFDS_READ_INDEX] = -1;
+    loop->wake_reader_registered        = false;
+    wloopCloseUnregisteredEventFDS(loop);
+    --loop->intern_nevents;
+    mutexUnlock(&loop->custom_events_mutex);
 }
 
 /**
@@ -807,7 +967,17 @@ static bool wloopArmWakeupLocked(wloop_t *loop)
 
     if (loop->eventfds[EVENTFDS_WRITE_INDEX] == -1)
     {
-        if (wloopCreateEventFDS(loop) != 0)
+        if (loop->dispatch_started)
+        {
+            return false;
+        }
+#ifdef EVENT_IOCP
+        // A short-lived producer can publish a byte, but Windows cancels a
+        // native receive when its issuing thread exits. Leave it to the owner.
+        if (! wloopEnsureWakeDescriptorsLocked(loop))
+#else
+        if (! wloopPrepareWakeupLocked(loop))
+#endif
         {
             return false;
         }
@@ -881,6 +1051,41 @@ classify:
     return true;
 }
 
+static bool wloopPrepareDispatchLocked(wloop_t *loop)
+{
+    // Rearm accepted work if a previous owner-side initialization attempt
+    // lost its wake byte when cleaning up a failed reader registration.
+    return wloopPrepareWakeupLocked(loop) &&
+           ((event_queue_empty(&loop->custom_events) && event_queue_empty(&loop->control_events)) ||
+            wloopArmWakeupLocked(loop));
+}
+
+int wloopProcessEvents(wloop_t *loop, int timeout_ms)
+{
+    if (processing_events || callback_root_depth != 0)
+        return kWLoopRunErrorAlreadyRunning;
+    atomicStoreExplicit(&loop->deferred_owner_tid, getTID(), memory_order_relaxed);
+    // A standalone timer loop can dispatch without a wake channel. If a
+    // producer already prepared descriptors, the owner must register the reader.
+    mutexLock(&loop->custom_events_mutex);
+    loop->dispatch_started = true;
+    const bool needs_wake  = loop->eventfds[EVENTFDS_READ_INDEX] != -1 || wloopHasWakePools(loop);
+    const bool ready       = ! loop->normal_admission_open || ! needs_wake || wloopPrepareDispatchLocked(loop);
+    // Let a fresh standalone loop collect work and accept wloopStop() during the step.
+    const bool start_step =
+        ready && ! loop->worker_owned && wloopLoadStatus(loop) == WLOOP_STATUS_STOP && loop->normal_admission_open;
+    if (start_step)
+        wloopStoreStatus(loop, WLOOP_STATUS_RUNNING);
+    mutexUnlock(&loop->custom_events_mutex);
+
+    if (UNLIKELY(! ready))
+        return kWLoopRunErrorWakeupInit;
+    const int result = wloopProcessEventsOnOwner(loop, timeout_ms, false);
+    if (start_step)
+        wloopStoreStatus(loop, WLOOP_STATUS_STOP);
+    return result;
+}
+
 bool wloopPostEvent(wloop_t *loop, wevent_t *ev)
 {
     if (loop == NULL || ev == NULL)
@@ -900,11 +1105,11 @@ bool wloopPostEvent(wloop_t *loop, wevent_t *ev)
     }
 
     bool success = false;
-    if (! wloopNormalAdmissionBegin(loop))
-    {
-        return false;
-    }
     mutexLock(&loop->custom_events_mutex);
+    if (! loop->normal_admission_open)
+    {
+        goto unlock;
+    }
     if (! wloopArmWakeupLocked(loop))
     {
         wloge("wloopPostEvent failed!");
@@ -920,7 +1125,6 @@ bool wloopPostEvent(wloop_t *loop, wevent_t *ev)
     success = true;
 unlock:
     mutexUnlock(&loop->custom_events_mutex);
-    wloopNormalAdmissionEnd(loop);
     return success;
 }
 
@@ -975,13 +1179,16 @@ static void wloopInit(wloop_t *loop)
 
     atomic_init(&loop->status, WLOOP_STATUS_STOP);
     loop->pid = getTID();
-    atomicStoreExplicit(&loop->stop_requested, false, memory_order_relaxed);
-    atomicStoreExplicit(&loop->normal_admission_open, true, memory_order_relaxed);
+    atomic_init(&loop->stop_requested, false);
+    loop->normal_admission_open  = true;
     loop->control_admission_open = true;
     // loop->tid = getTID();  tid is taken at wloop_create
 
     // idles
     list_init(&loop->idles);
+    list_init(&loop->deferred);
+    list_init(&loop->deferred_ready);
+    atomic_init(&loop->deferred_owner_tid, getTID());
 
     // timers
     heap_init(&loop->timers, timersCompare);
@@ -996,9 +1203,7 @@ static void wloopInit(wloop_t *loop)
     // iowatcherInit(loop);
 
     // custom_events
-    mutexInit(&loop->normal_admission_mutex);
     mutexInit(&loop->custom_events_mutex);
-    // NOTE: wloopCreateEventFDS when wloopPostEvent or wloopRun
     loop->eventfds[0] = loop->eventfds[1] = -1;
     loop->wakeup_pending                  = false;
 
@@ -1046,6 +1251,7 @@ static bool wloopDrainNativeIocp(wloop_t *loop)
 
 static bool wloopCleanup(wloop_t *loop)
 {
+    wloopDiscardDeferred(loop);
     // pendings
     printd("cleanup pendings...\n");
     for (int i = 0; i < WEVENT_PRIORITY_SIZE; ++i)
@@ -1163,12 +1369,11 @@ static bool wloopCleanup(wloop_t *loop)
 
     // custom_events
     mutexLock(&loop->custom_events_mutex);
-    wloopDestroyEventFDS(loop);
+    wloopCloseUnregisteredEventFDS(loop);
     event_queue_cleanup(&loop->custom_events);
     event_queue_cleanup(&loop->control_events);
     mutexUnlock(&loop->custom_events_mutex);
     mutexDestroy(&loop->custom_events_mutex);
-    mutexDestroy(&loop->normal_admission_mutex);
     return true;
 }
 
@@ -1180,9 +1385,10 @@ void wloopQuiesceNormalWork(wloop_t *loop)
     }
 
     assert(currentThreadOwnsWorker((wid_t) loop->wid));
-    assert(! wloopNormalDispatchAllowed(loop));
+    wloopBeginQuiesce(loop);
 
-    discard wloopProcessPendings(loop);
+    wloopDiscardDeferred(loop);
+    wloopCancelPendings(loop);
 
     mutexLock(&loop->custom_events_mutex);
     loop->control_admission_open = false;
@@ -1230,6 +1436,14 @@ wloop_t *wloopCreate(int flags, buffer_pool_t *swimmingpool, long wid)
     return loop;
 }
 
+wloop_t *wloopCreateWorker(int flags, buffer_pool_t *pool, long wid)
+{
+    assert(wid >= 0 && wid < kInvalidWID);
+    wloop_t *loop      = wloopCreate(flags, pool, wid);
+    loop->worker_owned = true;
+    return loop;
+}
+
 void wloopDestroy(wloop_t **pp)
 {
     if (pp == NULL || *pp == NULL)
@@ -1237,6 +1451,7 @@ void wloopDestroy(wloop_t **pp)
     wloop_t *loop = *pp;
     if (wloopLoadStatus(loop) == WLOOP_STATUS_DESTROY)
         return;
+    wloopBeginQuiesce(loop);
     wloopStoreStatus(loop, WLOOP_STATUS_DESTROY);
     // wlogd("Eventloop shutdown worker=%ld", loop->wid);
     if (! wloopCleanup(loop))
@@ -1248,7 +1463,7 @@ void wloopDestroy(wloop_t **pp)
          * running further teardown; the operating system reclaims the retained
          * dependency graph atomically with process exit.
          */
-        wloge("fatal native IOCP shutdown: dependency graph retained; terminating without further teardown");
+        wlogf("fatal native IOCP shutdown: dependency graph retained; terminating without further teardown");
         _Exit(EXIT_FAILURE);
     }
     EVENTLOOP_FREE(loop);
@@ -1259,77 +1474,67 @@ void wloopDestroy(wloop_t **pp)
 thread_local wtimer_t *_loop_debug_timer = NULL;
 #endif
 
-// while (loop->status) { wloopProcessEvents(loop); }
 wloop_run_result_e wloopRun(wloop_t *loop)
 {
     if (loop == NULL)
         return kWLoopRunErrorNull;
-    if (wloopLoadStatus(loop) == WLOOP_STATUS_RUNNING)
+    if (processing_events || callback_root_depth != 0)
         return kWLoopRunErrorAlreadyRunning;
 
+    mutexLock(&loop->custom_events_mutex);
+    if (wloopLoadStatus(loop) == WLOOP_STATUS_RUNNING)
+    {
+        mutexUnlock(&loop->custom_events_mutex);
+        return kWLoopRunErrorAlreadyRunning;
+    }
+    atomicStoreExplicit(&loop->deferred_owner_tid, getTID(), memory_order_relaxed);
     wloopStoreStatus(loop, WLOOP_STATUS_RUNNING);
-    loop->pid = getTID();
-    // loop->tid = getTID();  tid is taken at wloop_create
-    // wlogd("wloopRun tid=%ld", loop->tid);
+    loop->dispatch_started = true;
+    const bool wake_ready  = ! loop->normal_admission_open || wloopPrepareDispatchLocked(loop);
+    mutexUnlock(&loop->custom_events_mutex);
 
     wloop_run_result_e result = kWLoopRunNoEvents;
-    int                eventfds_result;
-    bool               initialize_internal_events;
-
-    mutexLock(&loop->custom_events_mutex);
-    initialize_internal_events = loop->intern_nevents == 0;
-    eventfds_result            = 0;
-    if (initialize_internal_events && loop->eventfds[EVENTFDS_WRITE_INDEX] == -1)
-    {
-        eventfds_result = wloopCreateEventFDS(loop);
-    }
-    mutexUnlock(&loop->custom_events_mutex);
-    if (eventfds_result != 0)
+    loop->pid                 = getTID();
+    if (! wake_ready)
     {
         result = kWLoopRunErrorWakeupInit;
         goto exit_loop;
     }
 
 #ifdef DEBUG
-    if (initialize_internal_events)
+    if (loop->intern_nevents == 1)
     {
         _loop_debug_timer = wtimerAdd(loop, wloopStatTimerCallBack, WLOOP_STAT_TIMEOUT, INFINITE);
-        ++loop->intern_nevents;
+        if (_loop_debug_timer != NULL)
+        {
+            ++loop->intern_nevents;
+        }
     }
 #endif
 
     while (wloopLoadStatus(loop) != WLOOP_STATUS_STOP)
     {
-        if (atomicLoadExplicit(&loop->stop_requested, memory_order_relaxed))
-        {
-            result = kWLoopRunQuiesced;
-            break;
-        }
-        if (wloopLoadStatus(loop) == WLOOP_STATUS_PAUSE)
-        {
-            wwSleepMS(WLOOP_PAUSE_TIME);
-            wloopUpdateTime(loop);
-            continue;
-        }
         ++loop->loop_cnt;
+        bool idle_exit = false;
         if ((loop->flags & WLOOP_FLAG_QUIT_WHEN_NO_ACTIVE_EVENTS) && loop->nactives <= loop->intern_nevents)
         {
-            break;
+            // Posted cleanup and custom work do not contribute to nactives.
+            mutexLock(&loop->custom_events_mutex);
+            idle_exit = event_queue_empty(&loop->control_events) && event_queue_empty(&loop->custom_events);
+            mutexUnlock(&loop->custom_events_mutex);
         }
-        const int process_result = wloopProcessEvents(loop, WLOOP_MAX_BLOCK_TIME);
-        if (process_result < 0)
+        const int process_result = wloopProcessEventsOnOwner(loop, WLOOP_MAX_BLOCK_TIME, idle_exit);
+        if (UNLIKELY(process_result < 0))
         {
             result = (wloop_run_result_e) process_result;
             break;
         }
-        // The poller may have been woken by wloopRequestQuiesce(); re-check before
-        // blocking again.
-        if (atomicLoadExplicit(&loop->stop_requested, memory_order_relaxed))
+        if (! loop->normal_admission_open)
         {
             result = kWLoopRunQuiesced;
             break;
         }
-        if (loop->flags & WLOOP_FLAG_RUN_ONCE)
+        if (idle_exit || (loop->flags & WLOOP_FLAG_RUN_ONCE))
         {
             break;
         }
@@ -1360,19 +1565,16 @@ bool wloopCloseNormalAdmission(wloop_t *loop)
         return false;
     }
 
-    mutexLock(&loop->normal_admission_mutex);
-    if (! atomicLoadExplicit(&loop->normal_admission_open, memory_order_relaxed))
+    mutexLock(&loop->custom_events_mutex);
+    if (atomicLoadExplicit(&loop->stop_requested, memory_order_relaxed))
     {
-        mutexUnlock(&loop->normal_admission_mutex);
+        mutexUnlock(&loop->custom_events_mutex);
         return true;
     }
 
-    atomicStoreExplicit(&loop->normal_admission_open, false, memory_order_relaxed);
     atomicStoreExplicit(&loop->stop_requested, true, memory_order_relaxed);
-    mutexLock(&loop->custom_events_mutex);
     const bool woken = wloopArmWakeupLocked(loop);
     mutexUnlock(&loop->custom_events_mutex);
-    mutexUnlock(&loop->normal_admission_mutex);
 
     return woken;
 }
@@ -1580,10 +1782,8 @@ widle_t *widleAdd(wloop_t *loop, widle_cb cb, uint32_t repeat)
     {
         return NULL;
     }
-    mutexLock(&loop->normal_admission_mutex);
-    if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
+    if (UNLIKELY(! loop->normal_admission_open))
     {
-        mutexUnlock(&loop->normal_admission_mutex);
         return NULL;
     }
     widle_t *idle;
@@ -1594,7 +1794,6 @@ widle_t *widleAdd(wloop_t *loop, widle_cb cb, uint32_t repeat)
     list_add(&idle->node, &loop->idles);
     EVENT_ADD(loop, idle, cb);
     loop->nidles++;
-    mutexUnlock(&loop->normal_admission_mutex);
     return idle;
 }
 
@@ -1630,10 +1829,8 @@ static wtimer_t *wtimerAddTimeout(wloop_t *loop, wtimer_cb cb, uint32_t timeout_
 {
     if (loop == NULL || timeout_ms == 0)
         return NULL;
-    mutexLock(&loop->normal_admission_mutex);
-    if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
+    if (UNLIKELY(! loop->normal_admission_open))
     {
-        mutexUnlock(&loop->normal_admission_mutex);
         return NULL;
     }
     /* Foreign startup callers cannot borrow the loop owner's local pool. */
@@ -1659,7 +1856,6 @@ static wtimer_t *wtimerAddTimeout(wloop_t *loop, wtimer_cb cb, uint32_t timeout_
     heap_insert(&loop->timers, &timer->node);
     EVENT_ADD(loop, timer, cb);
     loop->ntimers++;
-    mutexUnlock(&loop->normal_admission_mutex);
     return (wtimer_t *) timer;
 }
 
@@ -1686,6 +1882,18 @@ void wtimerTestMakePendingOneShot(wtimer_t *timer)
 }
 #endif
 
+#ifdef WW_IDLE_TABLE_TEST_SEAM
+void wtimerTestDispatchRepeating(wtimer_t *timer)
+{
+    assert(timer != NULL && timer->active && ! timer->destroy && ! timer->pending);
+    assert(timer->repeat == INFINITE);
+    wloop_t *loop = timer->loop;
+    assert(loop->npendings == 0);
+    EVENT_PENDING(timer);
+    discard wloopProcessPendings(loop);
+}
+#endif
+
 bool wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
 {
     if (timer == NULL || timer->quiesced)
@@ -1693,15 +1901,12 @@ bool wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
         return false;
     }
     wloop_t *loop = timer->loop;
-    mutexLock(&loop->normal_admission_mutex);
-    if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
+    if (UNLIKELY(! loop->normal_admission_open))
     {
-        mutexUnlock(&loop->normal_admission_mutex);
         return false;
     }
     if (timer->event_type != WEVENT_TYPE_TIMEOUT)
     {
-        mutexUnlock(&loop->normal_admission_mutex);
         return false;
     }
     wtimeout_t *timeout = (wtimeout_t *) timer;
@@ -1730,7 +1935,6 @@ bool wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
     /* Dispatch may still hold its current or next pointer after this reset. */
     timer->pending_reset = timer->pending;
     EVENT_RESET(timer);
-    mutexUnlock(&loop->normal_admission_mutex);
     return true;
 }
 
@@ -1741,10 +1945,8 @@ wtimer_t *wtimerAddPeriod(wloop_t *loop, wtimer_cb cb, int8_t minute, int8_t hou
     {
         return NULL;
     }
-    mutexLock(&loop->normal_admission_mutex);
-    if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
+    if (UNLIKELY(! loop->normal_admission_open))
     {
-        mutexUnlock(&loop->normal_admission_mutex);
         return NULL;
     }
     wperiod_t *timer;
@@ -1761,7 +1963,6 @@ wtimer_t *wtimerAddPeriod(wloop_t *loop, wtimer_cb cb, int8_t minute, int8_t hou
     heap_insert(&loop->realtimers, &timer->node);
     EVENT_ADD(loop, timer, cb);
     loop->ntimers++;
-    mutexUnlock(&loop->normal_admission_mutex);
     return (wtimer_t *) timer;
 }
 
@@ -1822,6 +2023,20 @@ void wtimerDelete(wtimer_t *timer)
     }
 }
 
+void wtimerDeleteAndClear(wtimer_t **slot)
+{
+    assert(slot != NULL);
+    wtimer_t *timer = *slot;
+    if (timer == NULL)
+    {
+        return;
+    }
+
+    *slot = NULL;
+    weventSetUserData(timer, NULL);
+    wtimerDelete(timer);
+}
+
 const char *wioGetEngine(void)
 {
 #ifdef EVENT_SELECT
@@ -1873,13 +2088,17 @@ static inline wio_t *__wio_get(wloop_t *loop, int fd)
     return loop->ios.ptr[fd];
 }
 
-wio_t *wioGet(wloop_t *loop, int fd)
+static wio_t *wioGetInternal(wloop_t *loop, int fd, bool for_cleanup)
 {
     if (UNLIKELY(fd < 0 || fd > WIO_MAX_FD))
     {
         return NULL;
     }
     wio_t *io = __wio_get(loop, fd);
+    // Cleanup may adopt a fresh or reused descriptor without normal admission.
+    // Ordinary refusal leaves that descriptor caller-owned.
+    if (! for_cleanup && ! loop->normal_admission_open && (io == NULL || io->closed))
+        return NULL;
     if (io != NULL && io->closed && io->fd >= 0)
     {
         // The close callback still has access to this descriptor; do not reopen its wrapper mid-close.
@@ -1928,6 +2147,11 @@ wio_t *wioGet(wloop_t *loop, int fd)
     }
 
     return io;
+}
+
+wio_t *wioGet(wloop_t *loop, int fd)
+{
+    return wioGetInternal(loop, fd, false);
 }
 
 static void wioRequireTransferable(const wio_t *io)
@@ -2168,7 +2392,7 @@ bool wioExists(wloop_t *loop, int fd)
     return loop->ios.ptr[fd] != NULL;
 }
 
-static int wioAddWithNormalAuthority(wio_t *io, wio_cb cb, int events, bool already_admitted)
+int wioAdd(wio_t *io, wio_cb cb, int events)
 {
     printd("wioAdd fd=%d io->events=%d events=%d\n", wioGetFD(io), io->events, events);
     if (io->fd < 0)
@@ -2185,15 +2409,9 @@ static int wioAddWithNormalAuthority(wio_t *io, wio_cb cb, int events, bool alre
     {
         return -1;
     }
-    const bool control_io = wloopIOIsControl(io);
-    if (! control_io && ! already_admitted)
+    if (! loop->normal_admission_open && ! wloopIOIsControl(io))
     {
-        mutexLock(&loop->normal_admission_mutex);
-        if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
-        {
-            mutexUnlock(&loop->normal_admission_mutex);
-            return -1;
-        }
+        return -1;
     }
     if (! io->ready)
     {
@@ -2208,10 +2426,6 @@ static int wioAddWithNormalAuthority(wio_t *io, wio_cb cb, int events, bool alre
         if (UNLIKELY(add_error != 0))
         {
             io->error = add_error < 0 ? -add_error : add_error;
-            if (! control_io && ! already_admitted)
-            {
-                mutexUnlock(&loop->normal_admission_mutex);
-            }
             return add_error;
         }
         io->events |= events;
@@ -2227,21 +2441,7 @@ static int wioAddWithNormalAuthority(wio_t *io, wio_cb cb, int events, bool alre
     {
         io->cb = (wevent_cb) cb;
     }
-    if (! control_io && ! already_admitted)
-    {
-        mutexUnlock(&loop->normal_admission_mutex);
-    }
     return 0;
-}
-
-int wioAdd(wio_t *io, wio_cb cb, int events)
-{
-    return wioAddWithNormalAuthority(io, cb, events, false);
-}
-
-int wioAddAlreadyAdmitted(wio_t *io, wio_cb cb, int events)
-{
-    return wioAddWithNormalAuthority(io, cb, events, true);
 }
 
 int wioDel(wio_t *io, int events)
@@ -2347,7 +2547,10 @@ wio_t *wWrite(wloop_t *loop, int fd, sbuf_t *buf, wwrite_cb write_cb)
 {
     wio_t *io = wioGet(loop, fd);
     if (io == NULL)
+    {
+        bufferpoolReuseBuffer(loop->bufpool, buf);
         return NULL;
+    }
     if (write_cb)
     {
         io->write_cb = write_cb;
@@ -2362,8 +2565,7 @@ wio_t *waccept(wloop_t *loop, int listenfd, waccept_cb accept_cb)
     wio_t *io = wioGet(loop, listenfd);
     if (io == NULL || wioIsClosed(io))
     {
-        // Invalid indexes remain caller-owned; an initialized rejected socket
-        // has already been closed.
+        // An unregistered descriptor remains caller-owned.
         return NULL;
     }
     if (accept_cb)
@@ -2380,8 +2582,7 @@ wio_t *wconnect(wloop_t *loop, int connfd, wconnect_cb connect_cb)
     wio_t *io = wioGet(loop, connfd);
     if (io == NULL || wioIsClosed(io))
     {
-        // Invalid indexes remain caller-owned; an initialized rejected socket
-        // has already been closed.
+        // An unregistered descriptor remains caller-owned.
         return NULL;
     }
     if (connect_cb)
@@ -2395,7 +2596,7 @@ wio_t *wconnect(wloop_t *loop, int connfd, wconnect_cb connect_cb)
 
 void wClose(wloop_t *loop, int fd)
 {
-    wio_t *io = wioGet(loop, fd);
+    wio_t *io = wioGetInternal(loop, fd, true);
     if (io == NULL)
         return;
     wioClose(io);

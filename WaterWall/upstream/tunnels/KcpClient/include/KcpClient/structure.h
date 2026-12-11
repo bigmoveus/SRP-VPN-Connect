@@ -55,14 +55,12 @@ struct kcpclient_session_s
     tunnel_t            *tunnel;
     line_t              *application;
     line_t              *transport;
-    tou_session_t       *driver;
+    kcp_session_t       *driver;
     kcpclient_session_t *prev;
     kcpclient_session_t *next;
     wid_t                wid;
     link_quality_carrier_state_t quality;        // KCP counters folded into the link totals
     uint64_t             received_bytes; // UDP payload received from the server
-    bool                 next_init_entered;
-    bool                 transport_finished;
     bool                 carrier_paused;
     bool                 application_read_hold;
     bool                 application_est_delivered;
@@ -83,7 +81,7 @@ enum
     kKcpClientIpv4HeaderSize = 20,
     kKcpClientUdpHeaderSize  = 8,
     kKcpClientKcpHeaderSize  = 24,
-    kKcpClientKcpMaximumMtu  = kTouMaximumKcpPacketSize,
+    kKcpClientKcpMaximumMtu  = kKcpMaximumPacketSize,
 };
 
 enum kcpclient_kcpsettings_e
@@ -109,7 +107,7 @@ static inline uint32_t kcpclientGetOuterFecOverhead(const kcpclient_tstate_t *ts
 
 static inline int kcpclientGetKcpMtu(const kcpclient_tstate_t *ts)
 {
-    const int budget = (int) ts->send_mtu - kKcpClientIpv4HeaderSize - kKcpClientUdpHeaderSize - kTouEnvelopeSize -
+    const int budget = (int) ts->send_mtu - kKcpClientIpv4HeaderSize - kKcpClientUdpHeaderSize - kKcpEnvelopeSize -
                        (int) kcpclientGetOuterFecOverhead(ts);
     return min(budget, kKcpClientKcpMaximumMtu);
 }

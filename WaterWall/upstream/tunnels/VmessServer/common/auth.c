@@ -185,24 +185,41 @@ static bool authArmWorker(vmessserver_auth_worker_t *worker, uint64_t due_ms)
     return true;
 }
 
-static void authScheduleFailure(vmessserver_auth_runtime_t *runtime, wid_t wid)
+static void authRequiredWorkFailed(vmessserver_auth_runtime_t *runtime)
 {
-    if (authStopping(runtime) || wloopQuiesceRequested(getWorkerLoop(wid)))
+    if (authStopping(runtime))
         return;
     LOGE("VmessServer: could not schedule required authentication work");
     if (! requestProgramShutdown(1))
+    {
+        LOGF("VmessServer: could not schedule required authentication work; orderly shutdown unavailable");
         abortProgramNow(1);
+    }
+}
+
+static void authScheduleFailure(vmessserver_auth_runtime_t *runtime, wid_t wid)
+{
+    assert(currentThreadOwnsWorker(wid));
+    /* Timer refusal is owner-local; message cancellation has its own reason. */
+    if (! wloopIsQuiescing(getWorkerLoop(wid)))
+        authRequiredWorkFailed(runtime);
+}
+
+static void authPumpSettled(vmessserver_auth_worker_t *worker)
+{
+    mutexLock(&worker->runtime->mutex);
+    worker->pump_queued = false;
+    mutexUnlock(&worker->runtime->mutex);
 }
 
 static void authPumpCancelled(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
     discard                    arg2;
     discard                    arg3;
-    discard                    reason;
     vmessserver_auth_worker_t *worker = arg1;
-    mutexLock(&worker->runtime->mutex);
-    worker->pump_queued = false;
-    mutexUnlock(&worker->runtime->mutex);
+    authPumpSettled(worker);
+    if (reason == kWorkerMessageCancelTargetUnavailable || reason == kWorkerMessageCancelEnqueueFailure)
+        authRequiredWorkFailed(worker->runtime);
 }
 
 static void authPumpTask(void *worker_ptr, void *arg1, void *arg2, void *arg3)
@@ -211,7 +228,9 @@ static void authPumpTask(void *worker_ptr, void *arg1, void *arg2, void *arg3)
     vmessserver_auth_worker_t *worker = arg1;
     assert(owner->wid == worker->wid);
     discard owner;
-    authPumpCancelled(worker, arg2, arg3, kWorkerMessageCancelQuiesced);
+    discard arg2;
+    discard arg3;
+    authPumpSettled(worker);
     authRunWorker(worker);
 }
 
@@ -225,9 +244,13 @@ static void authQueueWorker(vmessserver_auth_worker_t *worker)
     if (needed)
         worker->pump_queued = true;
     mutexUnlock(&runtime->mutex);
-    if (needed && sendWorkerMessageForceQueueWithCleanup(
-                      worker->wid, authPumpTask, authPumpCancelled, worker, NULL, NULL) != kWorkerMessageSubmitAccepted)
-        authScheduleFailure(runtime, worker->wid);
+    if (needed)
+    {
+        const worker_message_submit_result_e result =
+            sendWorkerMessageForceQueueWithCleanup(worker->wid, authPumpTask, authPumpCancelled, worker, NULL, NULL);
+        /* Cancellation owns refusal reporting as well as latch settlement. */
+        discard result;
+    }
 }
 
 static void authWakeAll(vmessserver_auth_runtime_t *runtime)
@@ -289,15 +312,21 @@ static bool authReadSource(vmessserver_auth_runtime_t *runtime, authenticationcl
     return true;
 }
 
+static void authBuildSettled(vmessserver_auth_runtime_t *runtime)
+{
+    mutexLock(&runtime->mutex);
+    runtime->builder_queued = false;
+    mutexUnlock(&runtime->mutex);
+}
+
 static void authBuildCancelled(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
     discard                     arg2;
     discard                     arg3;
-    discard                     reason;
     vmessserver_auth_runtime_t *runtime = arg1;
-    mutexLock(&runtime->mutex);
-    runtime->builder_queued = false;
-    mutexUnlock(&runtime->mutex);
+    authBuildSettled(runtime);
+    if (reason == kWorkerMessageCancelTargetUnavailable || reason == kWorkerMessageCancelEnqueueFailure)
+        authRequiredWorkFailed(runtime);
 }
 
 static void authBuildTask(void *worker_ptr, void *arg1, void *arg2, void *arg3)
@@ -305,8 +334,10 @@ static void authBuildTask(void *worker_ptr, void *arg1, void *arg2, void *arg3)
     worker_t *owner = worker_ptr;
     assert(owner->wid == 0);
     discard                     owner;
+    discard                     arg2;
+    discard                     arg3;
     vmessserver_auth_runtime_t *runtime = arg1;
-    authBuildCancelled(runtime, arg2, arg3, kWorkerMessageCancelQuiesced);
+    authBuildSettled(runtime);
     if (authStopping(runtime))
         return;
     mutexLock(&runtime->mutex);
@@ -433,9 +464,13 @@ static void authRequestBuild(vmessserver_auth_runtime_t *runtime)
     if (needed)
         runtime->builder_queued = true;
     mutexUnlock(&runtime->mutex);
-    if (needed && sendWorkerMessageForceQueueWithCleanup(0, authBuildTask, authBuildCancelled, runtime, NULL, NULL) !=
-                      kWorkerMessageSubmitAccepted)
-        authScheduleFailure(runtime, 0);
+    if (needed)
+    {
+        const worker_message_submit_result_e result =
+            sendWorkerMessageForceQueueWithCleanup(0, authBuildTask, authBuildCancelled, runtime, NULL, NULL);
+        /* Cancellation owns refusal reporting as well as latch settlement. */
+        discard result;
+    }
 }
 
 static int authPinSnapshot(vmessserver_auth_job_t *job)
@@ -828,7 +863,7 @@ void vmessserverAuthOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
     vmessserver_tstate_t      *ts     = tunnelGetState(t);
     vmessserver_auth_worker_t *worker = &ts->auth->workers[wid];
     while (ts->owned_backends != NULL && ts->owned_backends[wid] != NULL)
-        vmessserverCloseUdpRemoteLineInternal(t, ts->owned_backends[wid]->line, true);
+        vmessserverCloseLineBidirectional(t, ts->owned_backends[wid]->line);
     while (worker->head != NULL)
     {
         line_t *line = worker->head->state->line;

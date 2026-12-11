@@ -65,15 +65,15 @@ static void quicDetachSide(quic_context_t *context, bool application, bool notif
     const quic_tstate_t *state = tunnelGetState(t);
     bool                 owned = application != state->client;
     lineRef(line);
-    memoryZeroAligned32(lineGetState(line, t), tunnelGetCorrectAlignedLineStateSize(sizeof(quic_lstate_t)));
-    if (notify && (! owned || context->next_init_sent))
+    lineZeroState(lineGetState(line, t), sizeof(quic_lstate_t));
+    if (notify)
     {
         if (owned)
             tunnelNextUpStreamFinish(t, line);
         else
             tunnelPrevDownStreamFinish(t, line);
     }
-    if (owned && lineIsAlive(line))
+    if (owned)
         lineDestroy(line);
     lineUnref(line);
 }
@@ -82,7 +82,7 @@ void quicRetire(quic_context_t *context)
 {
     assert(context->attached && context->driving);
     context->attached = false;
-    quicCancelTimer(context);
+    quicCancelWakeups(context);
     quic_tstate_t *state = tunnelGetState(context->tunnel);
     if (context->previous != NULL)
         context->previous->next = context->next;
@@ -171,9 +171,9 @@ quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
 {
     assert(lineIsOnCurrentWorker(l));
     quic_lstate_t *line_state = lineGetState(l, t);
-    memoryZeroAligned32(line_state, tunnelGetCorrectAlignedLineStateSize(sizeof(*line_state)));
+    lineZeroState(line_state, sizeof(*line_state));
     quic_tstate_t *state = tunnelGetState(t);
-    if (atomicLoadRelaxed(&state->stopping) || ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
+    if (atomicLoadRelaxed(&state->stopping))
         return NULL;
     address_context_t *destination = lineGetDestinationAddressContext(l);
     const uint8_t      transport   = state->client ? kAddressContextTransportTcp : kAddressContextTransportUdp;
@@ -214,9 +214,7 @@ quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
     bool entered = quicEnter(context);
     assert(entered);
     discard entered;
-    /* The caller dispatches next Init immediately; nested callbacks may finish
-     * either line before that dispatch returns. */
-    context->next_init_sent = true;
+    /* Next Init is the first callout after publication and can finish either line. */
     return context;
 }
 
@@ -237,8 +235,7 @@ void quicCompleteLineInit(quic_context_t *context)
 static bool quicForwardCarrierFlow(quic_context_t *context, bool paused)
 {
     line_t *carrier = context->carrier_line;
-    if (carrier == NULL || ! lineIsAlive(carrier))
-        return false;
+    assert(context->attached && carrier != NULL && lineIsAlive(carrier));
     tunnel_t            *t      = context->tunnel;
     const quic_tstate_t *state  = tunnelGetState(t);
     LineTaskFnNoBuf      signal = state->client ? (paused ? tunnelNextUpStreamPause : tunnelNextUpStreamResume)
@@ -249,7 +246,7 @@ static bool quicForwardCarrierFlow(quic_context_t *context, bool paused)
 static bool quicRetireIfDispatchClosed(quic_context_t *context)
 {
     const quic_tstate_t *state = tunnelGetState(context->tunnel);
-    if (atomicLoadRelaxed(&state->stopping) || ! wloopNormalDispatchAllowed(getWorkerLoop(context->wid)))
+    if (atomicLoadRelaxed(&state->stopping))
     {
         quicRetire(context);
         return true;
@@ -310,9 +307,8 @@ void quicFinishCarrier(tunnel_t *t, line_t *l)
 void quicRelayEst(tunnel_t *t, line_t *l)
 {
     quic_context_t *context = quicGetContext(t, l);
-    assert(context != NULL);
-    if (! context->attached)
-        return;
+    /* Retirement clears the next-side association before its first callout. */
+    assert(context != NULL && context->attached && quicNextLine(context) == l);
     const quic_tstate_t *state  = tunnelGetState(t);
     line_t              *target = state->client ? context->application_line : context->carrier_line;
     if (target == NULL)
@@ -418,7 +414,7 @@ void quicQuiesceWorker(tunnel_t *t, wid_t wid)
     for (quic_context_t *session = state->workers[wid]; session != NULL; session = session->next)
     {
         assert(! session->driving);
-        quicCancelTimer(session);
+        quicCancelWakeups(session);
     }
 }
 void quicStopWorker(tunnel_t *t, wid_t wid)

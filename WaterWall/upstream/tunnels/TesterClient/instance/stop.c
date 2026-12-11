@@ -51,7 +51,7 @@ void testerclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     }
 
     testerclient_worker_state_t *slot = &ts->workers[wid];
-    if (slot->line == NULL || slot->closed)
+    if (slot->line == NULL)
     {
         return;
     }
@@ -67,13 +67,7 @@ void testerclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_c
 
     testerclient_lstate_t *ls = lineGetState(l, t);
     testerclientLinestateDestroy(ls);
-    if (lineIsAlive(l))
-    {
-        tunnelNextUpStreamFinish(t, l);
-    }
-    if (lineIsAlive(l))
-    {
-        lineDestroy(l);
-    }
+    tunnelNextUpStreamFinish(t, l);
+    lineDestroy(l);
     lineUnref(l);
 }

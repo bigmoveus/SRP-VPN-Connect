@@ -19,6 +19,7 @@ struct quic_context
     buffer_pool_t              *pool;
     ww_quic_engine_t           *engine;
     wtimer_t                   *timer;
+    wloop_deferred_t            pump_deferred;
     quic_context_t             *previous;
     quic_context_t             *next;
     buffer_budget_t             application_budget;
@@ -35,7 +36,6 @@ struct quic_context
     bool                        attached : 1;
     bool                        driving : 1;
     bool                        started : 1;
-    bool                        next_init_sent : 1;
     bool                        pressure : 1;
     bool                        carrier_paused : 1;
     bool                        application_paused_carrier : 1;
@@ -58,5 +58,5 @@ void            quicPressure(quic_context_t *context);
 void            quicPump(quic_context_t *context);
 void            quicRecordLinkQuality(quic_context_t *context, bool final);
 void            quicReconcileFinal(quic_context_t *context);
-void            quicCancelTimer(quic_context_t *context);
+void            quicCancelWakeups(quic_context_t *context);
 void            quicArm(quic_context_t *context, bool more_work);

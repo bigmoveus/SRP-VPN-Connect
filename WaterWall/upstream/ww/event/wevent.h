@@ -61,10 +61,11 @@ struct wloop_s
 {
     uint32_t   flags;
     atomic_int status;
-    // Shutdown-control level trigger. The worker control mutex publishes the
-    // lifecycle context; the wake descriptor supplies progress only.
+    // Foreign producers only request a stop. The owner observes it at loop checkpoints.
     atomic_bool stop_requested;
-    atomic_bool normal_admission_open;
+    // Changes only at an owner checkpoint or exclusive teardown. Foreign normal
+    // posts read it under custom_events_mutex; owner-local APIs read it directly.
+    bool        normal_admission_open;
     uint64_t    start_ms;     // ms
     uint64_t    start_hrtime; // us
     uint64_t    end_hrtime;
@@ -81,6 +82,14 @@ struct wloop_s
     uint32_t intern_nevents;
     uint32_t nactives;
     uint32_t npendings;
+    // Owner-local deferred wakeups: new work and the captured FIFO prefix.
+    struct list_head deferred;
+    struct list_head deferred_ready;
+    atomic_long      deferred_owner_tid;
+    bool             worker_owned; // Set before publication by wloopCreateWorker().
+    // Owner-local binding installed with message admission and cleared before
+    // queue/loop detachment. Its gate closes before raw-event admission.
+    struct worker_s *message_owner;
     // pendings: with priority as array.index
     wevent_t *pendings[WEVENT_PRIORITY_SIZE];
     // idles
@@ -107,18 +116,18 @@ struct wloop_s
     uint32_t iocp_posted_operations; // records currently posted to the kernel
 #endif
     // custom_events
-    // custom_events_mutex protects eventfds, both custom event queues,
-    // control_admission_open, wakeup_pending, and wake-channel initialization.
+    // custom_events_mutex serializes normal posts with owner admission closure and
+    // protects both queues, wake state, and the dispatch handoff. After the
+    // handoff, producers cannot modify the owner-local wake watcher.
     // wakeup_pending means that one readiness notification is armed for the
     // loop; it is not a count of queued events.
     int         eventfds[2];
     bool        wakeup_pending;
+    bool        wake_reader_registered;
     bool        control_admission_open;
+    bool        dispatch_started;
     event_queue custom_events;
     event_queue control_events;
-    // Serializes the final positive decision for every normal asynchronous
-    // root with admission closure.
-    wmutex_t normal_admission_mutex;
     wmutex_t custom_events_mutex;
 };
 

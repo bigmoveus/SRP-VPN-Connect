@@ -73,5 +73,8 @@ void udpconnectorTunnelUpStreamPause(tunnel_t *t, line_t *l)
 {
     udpconnector_lstate_t *ls = lineGetState(l, t);
 
-    udpconnectorSetReadPaused(ls, true);
+    if (ls->retirement == NULL)
+    {
+        udpconnectorSetReadPaused(ls, true);
+    }
 }

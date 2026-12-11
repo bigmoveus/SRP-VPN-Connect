@@ -1,21 +1,9 @@
 #include "internal.h"
 
-bool trojanclientAssociationAlive(tunnel_t *t, line_t *next_line, line_t *prev_line)
-{
-    /* A nested TCP request can retire our state while the line remains alive. */
-    if (! lineIsAlive(next_line) || ! lineIsAlive(prev_line) || ! tunnelIsActiveForLine(t, next_line))
-        return false;
-    trojanclient_lstate_t *ls      = lineGetState(next_line, t);
-    trojanclient_lstate_t *prev_ls = lineGetState(prev_line, t);
-    return ls->phase != kTrojanClientPhaseClosed && prev_ls->phase != kTrojanClientPhaseClosed &&
-           (next_line == prev_line || (ls->application_line == prev_line && prev_ls->carrier_line == next_line));
-}
-
 void trojanclientSendDueRequest(tunnel_t *t, line_t *l)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kTrojanClientPhaseClosed || ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) ||
-        ls->carrier_paused || ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
+    if (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) || ls->carrier_paused)
         return;
     /* Encoding consumes no caller input and performs its sole callback last. */
     if (UNLIKELY(! trojanclientSendInitialRequest(t, l, ls, NULL)))
@@ -40,11 +28,13 @@ void trojanclientStartNext(tunnel_t *t, line_t *l, line_t *application)
     if (application != l)
         lineRef(application);
     tunnelNextUpStreamInit(t, l);
-    if (trojanclientAssociationAlive(t, l, application))
+    /* Closing either UDP side destroys the owned carrier. Direct TCP can
+     * close or bypass the local state while the borrowed line survives. */
+    if (lineIsAlive(l))
     {
         trojanclient_lstate_t *ls   = lineGetState(l, t);
         wloop_t               *loop = getWorkerLoop(lineGetWID(l));
-        if (! ls->request_sent && wloopNormalDispatchAllowed(loop))
+        if (ls->phase != kTrojanClientPhaseClosed && ! ls->request_sent)
         {
             trojanclient_tstate_t *ts = tunnelGetState(t);
             firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
@@ -85,8 +75,8 @@ void trojanclientOnNextEstablished(tunnel_t *t, line_t *l, trojanclient_lstate_t
 void trojanclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kTrojanClientPhaseClosed || ls->kind == kTrojanClientLineKindUdpApplication)
-        return;
+    assert(ls->phase != kTrojanClientPhaseClosed);
+    assert(ls->kind != kTrojanClientLineKindUdpApplication);
     if (ls->kind == kTrojanClientLineKindDirect)
     {
         if (paused)
@@ -107,7 +97,7 @@ void trojanclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
     lineRef(l);
     lineRef(application);
     tunnelPrevDownStreamResume(t, application);
-    if (trojanclientAssociationAlive(t, l, application))
+    if (lineIsAlive(l))
         trojanclientSendDueRequest(t, l);
     lineUnref(application);
     lineUnref(l);

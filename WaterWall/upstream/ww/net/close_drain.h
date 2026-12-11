@@ -12,7 +12,9 @@ typedef struct close_drain_s close_drain_t;
 typedef void (*CloseDrainExpiredFn)(close_drain_t *);
 
 /* All access is on the owner worker. The record must stay at a stable address
- * until End unlinks it and detaches the timer callback. */
+ * until End unlinks it and detaches the timer callback. A drain belongs to an
+ * independent surviving leg/session, never to an owed terminal Finish on the
+ * exact normal line being closed. Detach that line before arming future work. */
 struct close_drain_s
 {
     close_drain_t     **link;
@@ -71,7 +73,7 @@ static inline void closeDrainTimerCallback(wtimer_t *timer)
 static inline bool closeDrainArm(close_drain_t *drain, wloop_t *loop)
 {
     const uint32_t remaining = closeDrainTimeRemaining(drain);
-    if (remaining == 0 || ! wloopNormalDispatchAllowed(loop))
+    if (remaining == 0 || wloopIsQuiescing(loop))
         return false;
     if (drain->timer != NULL)
         return true;

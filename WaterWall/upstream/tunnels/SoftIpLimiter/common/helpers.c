@@ -528,13 +528,8 @@ bool softiplimiterAdmitLine(tunnel_t *t, line_t *l, softiplimiter_lstate_t *ls, 
 bool softiplimiterTouchLine(tunnel_t *t, softiplimiter_lstate_t *ls, uint64_t now_ms,
                             softiplimiter_table_result_t *result)
 {
+    assert(ls->admitted && ls->ip_key_valid);
     softiplimiter_tstate_t *ts = tunnelGetState(t);
-
-    if (! ls->admitted || ! ls->ip_key_valid)
-    {
-        softiplimiterTableResultSet(result, kSoftIpLimiterTableMissingRow, 0, ts->simultaneous_user_limit, 0);
-        return false;
-    }
 
     // Fast path: shared read lock + atomic refresh for the common active case, so
     // concurrent workers do not serialize on the table lock for every payload.
@@ -626,24 +621,15 @@ void softiplimiterLogActiveClose(tunnel_t *t, line_t *l, const softiplimiter_lst
 void softiplimiterCloseLine(tunnel_t *t, line_t *l, softiplimiter_close_origin_t origin)
 {
     softiplimiter_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->closing)
-    {
-        return;
-    }
-
-    bool close_next = origin != kSoftIpLimiterCloseFromNext && ls->next_init_sent;
-    bool close_prev = origin != kSoftIpLimiterCloseFromPrev;
-
-    ls->closing = true;
-    ls->phase   = kSoftIpLimiterPhaseClosing;
+    bool                    close_next = origin != kSoftIpLimiterCloseFromNext && softiplimiterPhaseForwards(ls->phase);
+    bool                    close_prev = origin != kSoftIpLimiterCloseFromPrev;
     lineRef(l);
 
     softiplimiterReleaseLine(t, ls);
     /* Finish must not reflect to the initiating side; close targets are captured before destroying this state. */
     softiplimiterLinestateDestroy(ls);
 
-    if (close_next && lineIsAlive(l))
+    if (close_next)
     {
         tunnelNextUpStreamFinish(t, l);
     }
@@ -659,16 +645,15 @@ void softiplimiterCloseLine(tunnel_t *t, line_t *l, softiplimiter_close_origin_t
 static bool softiplimiterStartupStillActive(tunnel_t *t, line_t *l)
 {
     softiplimiter_lstate_t *ls = lineGetState(l, t);
-    return ls->next_init_sent && ! ls->closing && softiplimiterPhaseForwards(ls->phase);
+    return softiplimiterPhaseForwards(ls->phase);
 }
 
 static void softiplimiterEnsureNextInitAndFlushAs(tunnel_t *t, line_t *l, softiplimiter_lstate_t *ls,
                                                   softiplimiter_phase_t phase)
 {
-    assert(! ls->next_init_sent);
-    sbuf_t *first      = bufferstreamFullRead(&ls->in_stream);
-    ls->phase          = phase;
-    ls->next_init_sent = true;
+    assert(ls->phase == kSoftIpLimiterPhaseWaitIdentity && softiplimiterPhaseForwards(phase));
+    sbuf_t *first = bufferstreamFullRead(&ls->in_stream);
+    ls->phase     = phase;
     nextinitgateOpen(&ls->gate, t, l, first, softiplimiterStartupStillActive);
 }
 

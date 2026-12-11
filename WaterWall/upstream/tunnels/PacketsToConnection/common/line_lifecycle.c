@@ -140,6 +140,8 @@ bool ptcRequiredControlRefusedLocked(ptc_lstate_t *ls, const char *operation)
     LOGE("PacketsToConnection: required owner control '%s' was refused; flow detached", operation);
     if (! signalmanagerRequestShutdownPreservingAcceptedStatus(1))
     {
+        LOGF("PacketsToConnection: required owner control '%s' was refused; flow detached, orderly shutdown unavailable",
+             operation);
         abortProgramNow(1);
     }
     return aborted;
@@ -147,11 +149,6 @@ bool ptcRequiredControlRefusedLocked(ptc_lstate_t *ls, const char *operation)
 
 static void ptcCloseOwnedLine(tunnel_t *t, line_t *l, bool graceful_tcp, bool finish_next)
 {
-    if (! lineIsAlive(l))
-    {
-        return;
-    }
-
     lineRef(l);
 
     ptc_lstate_t *ls = lineGetState(l, t);
@@ -203,10 +200,7 @@ static void ptcCloseOwnedLine(tunnel_t *t, line_t *l, bool graceful_tcp, bool fi
         tunnelNextUpStreamFinish(t, l);
     }
 
-    if (lineIsAlive(l))
-    {
-        lineDestroy(l);
-    }
+    lineDestroy(l);
 
     lineUnref(l);
 }

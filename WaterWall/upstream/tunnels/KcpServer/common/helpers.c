@@ -39,7 +39,7 @@ static bool carrierCanDrain(const kcpserver_carrier_t *carrier)
 {
     const kcpserver_tstate_t *ts = tunnelGetState(carrier->tunnel);
     return carrier->active && lineIsAlive(carrier->line) && ! atomicLoadRelaxed(&ts->stopping) &&
-           ! ts->workers[carrier->wid].quiescing && wloopNormalDispatchAllowed(getWorkerLoop(carrier->wid));
+           ! ts->workers[carrier->wid].quiescing;
 }
 
 static void retireService(kcpserver_session_t *session, bool notify_service)
@@ -57,10 +57,7 @@ static void retireService(kcpserver_session_t *session, bool notify_service)
     {
         tunnelNextUpStreamFinish(t, service);
     }
-    if (lineIsAlive(service))
-    {
-        lineDestroy(service);
-    }
+    lineDestroy(service);
     lineUnref(service);
 }
 
@@ -83,35 +80,32 @@ static void resumeCarrierForDrain(void *user)
 {
     kcpserver_session_t *session = user;
     releaseServiceReadHold(session, true);
-    if (touSessionIsAlive(session->engine) && ! carrierCanDrain(session->carrier))
+    if (kcpSessionIsAlive(session->engine) && ! carrierCanDrain(session->carrier))
     {
-        touSessionAbort(session->engine, kTouAborted);
+        kcpSessionAbort(session->engine, kKcpAborted);
     }
 }
 
 void kcpserverFinishService(kcpserver_session_t *session)
 {
-    tou_session_t *engine = session->engine;
-    touSessionRetain(engine);
+    kcp_session_t *engine = session->engine;
+    kcpSessionRetain(engine);
     /* Destroy the owned service before any carrier callback resumes protocol work. */
     retireService(session, false);
     if (carrierCanDrain(session->carrier))
     {
-        touSessionAppFinish(engine, resumeCarrierForDrain);
+        kcpSessionAppFinish(engine, resumeCarrierForDrain);
     }
     else
     {
-        touSessionAbort(engine, kTouAborted);
+        kcpSessionAbort(engine, kKcpAborted);
     }
-    touSessionRelease(engine);
+    kcpSessionRelease(engine);
 }
 
 void kcpserverCarrierClose(kcpserver_carrier_t *carrier, bool notify_owner)
 {
-    if (! carrier->active)
-    {
-        return;
-    }
+    assert(carrier->active);
     kcpserverCarrierRetain(carrier);
     carrier->active            = false;
     carrier->pending           = false;
@@ -142,16 +136,42 @@ void kcpserverCarrierClose(kcpserver_carrier_t *carrier, bool notify_owner)
     bufferqueueDestroy(&carrier->input);
     bufferbudgetAssertEmpty(&carrier->input_budget);
     kcpserverLinestateDestroy(lineGetState(line, t));
-    /* Close source admission before service Finish can reenter with another datagram.
-     * This is a borrowed normal carrier; its UDP owner performs logical destruction.
-     * The carrier's physical reference and saved pool outlive all session cleanup. */
-    if (notify_owner && lineIsAlive(line))
+    /* Abort every engine and detach every service before calling either neighbor.
+     * A service peer can still Finish a sibling while the notifications run. */
+    line_t *services[kKcpMaximumSessions];
+    size_t  count = 0;
+    while (carrier->sessions != NULL)
+    {
+        kcpserver_session_t *session = carrier->sessions;
+        if (session->service != NULL && session->init_entered)
+        {
+            line_t *service  = session->service;
+            session->service = NULL;
+            lineRef(service);
+            kcpserver_lstate_t *ls = lineGetState(service, t);
+            *ls                    = (kcpserver_lstate_t) {.kind = kKcpServerRetiringService};
+            assert(count < ARRAY_SIZE(services));
+            services[count++] = service;
+        }
+        kcpSessionAbort(session->engine, kKcpAborted);
+    }
+    /* The carrier's UDP owner closes its read admission before service Finish. */
+    if (notify_owner)
     {
         tunnelPrevDownStreamFinish(t, line);
     }
-    while (carrier->sessions != NULL)
+    for (size_t i = 0; i < count; ++i)
     {
-        touSessionAbort(carrier->sessions->engine, kTouAborted);
+        line_t *service = services[i];
+        if (lineIsAlive(service))
+        {
+            kcpserver_lstate_t *ls = lineGetState(service, t);
+            assert(ls->kind == kKcpServerRetiringService);
+            kcpserverLinestateDestroy(ls);
+            tunnelNextUpStreamFinish(t, service);
+            lineDestroy(service);
+        }
+        lineUnref(service);
     }
     kcpserverCarrierRelease(carrier); // Published carrier/root ownership.
     kcpserverCarrierRelease(carrier); // Call-local guard.
@@ -165,7 +185,7 @@ static void sessionDestroyed(void *user)
     memoryFree(session);
 }
 
-static void sessionTerminal(void *user, tou_result_t result)
+static void sessionTerminal(void *user, kcp_result_t result)
 {
     kcpserver_session_t *session = user;
     kcpserver_carrier_t *carrier = session->carrier;
@@ -187,7 +207,7 @@ static void sessionTerminal(void *user, tou_result_t result)
     --carrier->session_count;
     retireService(session, true);
     releaseServiceReadHold(session, carrier->sessions != NULL || carrier->pending);
-    if (result != kTouConfirmed && result != kTouPeerDrained && result != kTouAborted)
+    if (result != kKcpConfirmed && result != kKcpPeerDrained && result != kKcpAborted)
     {
         LOGD("KcpServer: session aborted (result %d)", (int) result);
     }
@@ -195,7 +215,7 @@ static void sessionTerminal(void *user, tou_result_t result)
     {
         kcpserverCarrierClose(carrier, true);
     }
-    touSessionRelease(session->engine); // Carrier session-map ownership.
+    kcpSessionRelease(session->engine); // Carrier session-map ownership.
 }
 
 static void sessionEmit(void *user, sbuf_t *packet)
@@ -255,11 +275,11 @@ static void sessionPressure(void *user, bool paused)
     lineUnref(service);
 }
 
-void kcpserverCarrierControl(kcpserver_carrier_t *carrier, uint8_t kind, const uint8_t client[kTouNonceSize],
-                             const uint8_t server[kTouNonceSize], const tou_settings_t *settings)
+void kcpserverCarrierControl(kcpserver_carrier_t *carrier, uint8_t kind, const uint8_t client[kKcpNonceSize],
+                             const uint8_t server[kKcpNonceSize], const kcp_settings_t *settings)
 {
     assert(carrier->active);
-    sbuf_t *packet = touControlCreate(lineGetBufferPool(carrier->line), kind, client, server, settings);
+    sbuf_t *packet = kcpControlCreate(lineGetBufferPool(carrier->line), kind, client, server, settings);
     if (packet == NULL)
     {
         kcpserverCarrierClose(carrier, true);
@@ -271,12 +291,12 @@ void kcpserverCarrierControl(kcpserver_carrier_t *carrier, uint8_t kind, const u
     lineUnref(line);
 }
 
-static kcpserver_session_t *findSession(kcpserver_carrier_t *carrier, const tou_wire_t *wire, bool exact_pair)
+static kcpserver_session_t *findSession(kcpserver_carrier_t *carrier, const kcp_wire_t *wire, bool exact_pair)
 {
     for (kcpserver_session_t *session = carrier->sessions; session != NULL; session = session->next)
     {
-        if (memcmp(touSessionClientNonce(session->engine), wire->client_nonce, kTouNonceSize) == 0 &&
-            (! exact_pair || memcmp(touSessionServerNonce(session->engine), wire->server_nonce, kTouNonceSize) == 0))
+        if (memcmp(kcpSessionClientNonce(session->engine), wire->client_nonce, kKcpNonceSize) == 0 &&
+            (! exact_pair || memcmp(kcpSessionServerNonce(session->engine), wire->server_nonce, kKcpNonceSize) == 0))
         {
             return session;
         }
@@ -323,12 +343,12 @@ static void deliverCarrierEst(kcpserver_session_t *session)
 static void promoteSession(kcpserver_carrier_t *carrier)
 {
     kcpserver_tstate_t *ts = tunnelGetState(carrier->tunnel);
-    assert(carrier->active && carrier->pending && carrier->session_count < kTouMaximumSessions);
+    assert(carrier->active && carrier->pending && carrier->session_count < kKcpMaximumSessions);
     kcpserver_session_t *session = memoryAllocateZero(sizeof(*session));
     session->carrier             = carrier;
     session->offered_settings    = carrier->offered_settings;
     kcpserverCarrierRetain(carrier);
-    tou_config_t config = {
+    kcp_config_t config = {
         .send_mtu                  = ts->send_mtu,
         .fec_enabled               = ts->fec_enabled,
         .fec_data_shards           = ts->fec_data_shards,
@@ -349,7 +369,7 @@ static void promoteSession(kcpserver_carrier_t *carrier)
         .pool                      = lineGetBufferPool(carrier->line),
         .loop                      = getWorkerLoop(lineGetWID(carrier->line)),
     };
-    const tou_callbacks_t callbacks = {
+    const kcp_callbacks_t callbacks = {
         .emit         = sessionEmit,
         .payload      = sessionPayload,
         .peer_close   = sessionPeerClose,
@@ -357,7 +377,7 @@ static void promoteSession(kcpserver_carrier_t *carrier)
         .terminal     = sessionTerminal,
         .destroy_user = sessionDestroyed,
     };
-    session->engine = touSessionCreate(
+    session->engine = kcpSessionCreate(
         &config, &callbacks, session, false, carrier->client_nonce, carrier->server_nonce, &carrier->pending_settings);
     if (session->engine == NULL)
     {
@@ -382,20 +402,20 @@ static void promoteSession(kcpserver_carrier_t *carrier)
     wtimerDelete(carrier->pending_timer);
     carrier->pending_timer = NULL;
     /* READY can immediately return KCP data or close the carrier. The service exists, but its next side is unopened. */
-    tou_session_t *engine = session->engine;
-    touSessionRetain(engine);
+    kcp_session_t *engine = session->engine;
+    kcpSessionRetain(engine);
     kcpserverCarrierControl(
-        carrier, kTouReady, touSessionClientNonce(engine), touSessionServerNonce(engine), touSessionSettings(engine));
-    if (touSessionIsAlive(engine) && session->service != NULL)
+        carrier, kKcpReady, kcpSessionClientNonce(engine), kcpSessionServerNonce(engine), kcpSessionSettings(engine));
+    if (kcpSessionIsAlive(engine) && session->service != NULL)
     {
         session->init_entered = true;
         lineRef(service);
         tunnelNextUpStreamInit(carrier->tunnel, service);
-        bool attached = lineIsAlive(service) && session->service == service;
+        bool service_alive = lineIsAlive(service);
         lineUnref(service);
-        if (touSessionIsAlive(engine))
+        if (kcpSessionIsAlive(engine))
         {
-            if (attached && carrier->transport_paused && ! session->carrier_pause_delivered)
+            if (service_alive && carrier->transport_paused && ! session->carrier_pause_delivered)
             {
                 session->carrier_pause_delivered = true;
                 lineRef(service);
@@ -406,17 +426,17 @@ static void promoteSession(kcpserver_carrier_t *carrier)
             {
                 deliverCarrierEst(session);
             }
-            if (touSessionIsAlive(engine))
+            if (kcpSessionIsAlive(engine))
             {
-                touSessionSetReady(engine);
-                touSessionStart(engine);
+                kcpSessionSetReady(engine);
+                kcpSessionStart(engine);
             }
         }
     }
-    touSessionRelease(engine);
+    kcpSessionRelease(engine);
 }
 
-static void processControl(kcpserver_carrier_t *carrier, const tou_wire_t *wire, const tou_settings_t *settings,
+static void processControl(kcpserver_carrier_t *carrier, const kcp_wire_t *wire, const kcp_settings_t *settings,
                            uint64_t now)
 {
     kcpserver_tstate_t *ts = tunnelGetState(carrier->tunnel);
@@ -424,9 +444,9 @@ static void processControl(kcpserver_carrier_t *carrier, const tou_wire_t *wire,
     {
         return;
     }
-    if (wire->kind == kTouHello)
+    if (wire->kind == kKcpHello)
     {
-        if (! touNonceIsZero(wire->server_nonce) || touNonceIsZero(wire->client_nonce) ||
+        if (! kcpNonceIsZero(wire->server_nonce) || kcpNonceIsZero(wire->client_nonce) ||
             settings->data_shards != (ts->fec_enabled ? ts->fec_data_shards : 0) ||
             settings->parity_shards != (ts->fec_enabled ? ts->fec_parity_shards : 0))
         {
@@ -435,27 +455,27 @@ static void processControl(kcpserver_carrier_t *carrier, const tou_wire_t *wire,
         kcpserver_session_t *known = findSession(carrier, wire, false);
         if (known != NULL)
         {
-            if (touSettingsEqual(&known->offered_settings, settings))
+            if (kcpSettingsEqual(&known->offered_settings, settings))
             {
                 kcpserverCarrierControl(carrier,
-                                        kTouChallenge,
-                                        touSessionClientNonce(known->engine),
-                                        touSessionServerNonce(known->engine),
-                                        touSessionSettings(known->engine));
+                                        kKcpChallenge,
+                                        kcpSessionClientNonce(known->engine),
+                                        kcpSessionServerNonce(known->engine),
+                                        kcpSessionSettings(known->engine));
             }
             return;
         }
         if (carrier->pending)
         {
-            if (memcmp(carrier->client_nonce, wire->client_nonce, kTouNonceSize) != 0 ||
-                ! touSettingsEqual(&carrier->offered_settings, settings))
+            if (memcmp(carrier->client_nonce, wire->client_nonce, kKcpNonceSize) != 0 ||
+                ! kcpSettingsEqual(&carrier->offered_settings, settings))
             {
                 return;
             }
         }
         else
         {
-            if (carrier->session_count >= kTouMaximumSessions)
+            if (carrier->session_count >= kKcpMaximumSessions)
             {
                 const uint64_t refusals = atomicIncU64Relaxed(&kcpserver_session_limit_refusals) + 1;
                 /* Repeated unauthenticated HELLO packets can hit a full carrier at packet rate. */
@@ -463,40 +483,40 @@ static void processControl(kcpserver_carrier_t *carrier, const tou_wire_t *wire,
                     LOGW("KcpServer: refusing HELLO: carrier session limit reached "
                          "(last_carrier_sessions=%zu, session_limit=%u, process_refusals_total=%" PRIu64 ")",
                          carrier->session_count,
-                         (unsigned) kTouMaximumSessions,
+                         (unsigned) kKcpMaximumSessions,
                          refusals);
                 return;
             }
-            memcpy(carrier->client_nonce, wire->client_nonce, kTouNonceSize);
-            touNonceGenerate(carrier->server_nonce);
+            memcpy(carrier->client_nonce, wire->client_nonce, kKcpNonceSize);
+            kcpNonceGenerate(carrier->server_nonce);
             carrier->offered_settings          = *settings;
             carrier->pending_settings          = *settings;
             carrier->pending_settings.close_ms = min(settings->close_ms, ts->close_drain_timeout_ms);
             carrier->pending                   = true;
-            if (! kcpserverArmPending(carrier, touDeadline(now, ts->no_recv_timeout_ms)))
+            if (! kcpserverArmPending(carrier, kcpDeadline(now, ts->no_recv_timeout_ms)))
             {
                 kcpserverCarrierClose(carrier, true);
                 return;
             }
         }
         kcpserverCarrierControl(
-            carrier, kTouChallenge, carrier->client_nonce, carrier->server_nonce, &carrier->pending_settings);
+            carrier, kKcpChallenge, carrier->client_nonce, carrier->server_nonce, &carrier->pending_settings);
     }
-    else if (wire->kind == kTouConfirm)
+    else if (wire->kind == kKcpConfirm)
     {
         kcpserver_session_t *known = findSession(carrier, wire, true);
         if (known != NULL)
         {
-            if (touSettingsEqual(touSessionSettings(known->engine), settings))
+            if (kcpSettingsEqual(kcpSessionSettings(known->engine), settings))
             {
-                kcpserverCarrierControl(carrier, kTouReady, wire->client_nonce, wire->server_nonce, settings);
+                kcpserverCarrierControl(carrier, kKcpReady, wire->client_nonce, wire->server_nonce, settings);
             }
             return;
         }
         if (carrier->pending && now < carrier->pending_deadline &&
-            memcmp(carrier->client_nonce, wire->client_nonce, kTouNonceSize) == 0 &&
-            memcmp(carrier->server_nonce, wire->server_nonce, kTouNonceSize) == 0 &&
-            touSettingsEqual(&carrier->pending_settings, settings))
+            memcmp(carrier->client_nonce, wire->client_nonce, kKcpNonceSize) == 0 &&
+            memcmp(carrier->server_nonce, wire->server_nonce, kKcpNonceSize) == 0 &&
+            kcpSettingsEqual(&carrier->pending_settings, settings))
         {
             promoteSession(carrier);
         }
@@ -505,11 +525,7 @@ static void processControl(kcpserver_carrier_t *carrier, const tou_wire_t *wire,
 
 void kcpserverCarrierInput(kcpserver_carrier_t *carrier, sbuf_t *buf)
 {
-    if (! carrier->active)
-    {
-        bufferpoolReuseBuffer(carrier->pool, buf);
-        return;
-    }
+    assert(carrier->active);
     if (! bufferqueueTryPushBack(&carrier->input, &buf))
     {
         const buffer_budget_cost_t used   = bufferbudgetGetUsage(&carrier->input_budget);
@@ -546,18 +562,18 @@ void kcpserverCarrierInput(kcpserver_carrier_t *carrier, sbuf_t *buf)
         {
             carrier->pending = false;
         }
-        tou_wire_t wire;
-        if (! touWireDecode(sbufGetRawPtr(buf), sbufGetLength(buf), &wire))
+        kcp_wire_t wire;
+        if (! kcpWireDecode(sbufGetRawPtr(buf), sbufGetLength(buf), &wire))
         {
             lineReuseBuffer(carrier->line, buf);
             continue;
         }
-        if (wire.kind == kTouKcp || wire.kind == kTouFec)
+        if (wire.kind == kKcpWirePacket || wire.kind == kKcpWireFec)
         {
             kcpserver_session_t *session = findSession(carrier, &wire, true);
             if (session != NULL)
             {
-                touSessionInput(session->engine, buf);
+                kcpSessionInput(session->engine, buf);
             }
             else
             {
@@ -566,9 +582,9 @@ void kcpserverCarrierInput(kcpserver_carrier_t *carrier, sbuf_t *buf)
         }
         else
         {
-            tou_settings_t settings;
-            bool           valid = (wire.kind == kTouHello || wire.kind == kTouConfirm) &&
-                         touSettingsDecode(wire.body, wire.body_len, &settings);
+            kcp_settings_t settings;
+            bool           valid = (wire.kind == kKcpHello || wire.kind == kKcpConfirm) &&
+                         kcpSettingsDecode(wire.body, wire.body_len, &settings);
             lineReuseBuffer(carrier->line, buf);
             if (valid)
             {
@@ -583,6 +599,8 @@ void kcpserverCarrierInput(kcpserver_carrier_t *carrier, sbuf_t *buf)
 void kcpserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
 {
     kcpserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->kind == kKcpServerRetiringService)
+        return;
     assert(ls->kind == kKcpServerService && ls->session != NULL);
     if (! ls->session->service_est_delivered)
     {
@@ -594,6 +612,8 @@ void kcpserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
 void kcpserverTunnelDownStreamPause(tunnel_t *t, line_t *l)
 {
     kcpserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->kind == kKcpServerRetiringService)
+        return;
     assert(ls->kind == kKcpServerService && ls->session != NULL);
     setCarrierReadHold(ls->session, true);
     relayToCarrier(ls->carrier, tunnelPrevDownStreamPause);
@@ -602,6 +622,8 @@ void kcpserverTunnelDownStreamPause(tunnel_t *t, line_t *l)
 void kcpserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
 {
     kcpserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->kind == kKcpServerRetiringService)
+        return;
     assert(ls->kind == kKcpServerService && ls->session != NULL);
     setCarrierReadHold(ls->session, false);
     if (ls->carrier->carrier_read_holds == 0)
@@ -612,12 +634,12 @@ void kcpserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
 
 void kcpserverRelayToServices(kcpserver_carrier_t *carrier, bool pressure)
 {
-    tou_session_t *engines[kTouMaximumSessions];
+    kcp_session_t *engines[kKcpMaximumSessions];
     size_t         count = 0;
     for (kcpserver_session_t *session = carrier->sessions; session != NULL; session = session->next)
     {
         engines[count++] = session->engine;
-        touSessionRetain(session->engine);
+        kcpSessionRetain(session->engine);
     }
     for (size_t i = 0; i < count; ++i)
     {
@@ -630,7 +652,7 @@ void kcpserverRelayToServices(kcpserver_carrier_t *carrier, bool pressure)
                 {
                     deliverCarrierEst(session);
                 }
-                else if (! touSessionIsPressured(session->engine) && lineIsAlive(session->service))
+                else if (! kcpSessionIsPressured(session->engine) && lineIsAlive(session->service))
                 {
                     line_t *service = session->service;
                     /* A preceding callback may have changed the shared carrier hold. */
@@ -649,7 +671,7 @@ void kcpserverRelayToServices(kcpserver_carrier_t *carrier, bool pressure)
                 break;
             }
         }
-        touSessionRelease(engines[i]);
+        kcpSessionRelease(engines[i]);
     }
 }
 

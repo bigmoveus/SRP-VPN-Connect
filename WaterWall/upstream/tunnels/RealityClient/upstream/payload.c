@@ -6,7 +6,7 @@ void realityclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     realityclient_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->terminal_closing || ls->next_finished)
+    if (ls->terminal_closing)
     {
         lineReuseBuffer(l, buf);
         return;
@@ -49,7 +49,7 @@ void realityclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (LIKELY(realityclientEncryptAndSend(t, l, buf)))
     {
         ls = lineGetState(l, t);
-        if (LIKELY(! ls->terminal_closing && ls->phase == kRealityClientPhaseRealityActive))
+        if (LIKELY(ls->phase == kRealityClientPhaseRealityActive))
         {
             ls->upstream_send_in_progress = false;
             discard realityclientFlushPendingUpstream(t, l);

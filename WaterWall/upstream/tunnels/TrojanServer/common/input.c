@@ -18,12 +18,6 @@ void trojanserverResetHeader(trojanserver_lstate_t *ls)
 
 void trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
 {
-    /* Final replay during drain may reach a server whose branch is still unopened. */
-    if (UNLIKELY(! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l)))))
-    {
-        trojanserverCloseLineBidirectional(t, l);
-        return;
-    }
     if (ls->short_password)
     {
         LOGW("TrojanServer: rejected segmented password authentication on worker %u", (unsigned int) lineGetWID(l));
@@ -144,13 +138,12 @@ bool trojanserverDecodeUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
         assert(decoded == kSocksAddressComplete);
         discard decoded;
         line_t *remote = trojanserverGetOrCreateUdpRemoteLine(t, l, ls, &target);
-        if (UNLIKELY(! lineIsAlive(l)))
-            return false;
         if (UNLIKELY(remote == NULL))
         {
             /* The current datagram was never transferred. Losing its backend
              * during Init cannot silently discard it and continue this batch. */
-            trojanserverCloseLineBidirectional(t, l);
+            if (lineIsAlive(l))
+                trojanserverCloseLineBidirectional(t, l);
             return false;
         }
         ls->selected_remote = remote;

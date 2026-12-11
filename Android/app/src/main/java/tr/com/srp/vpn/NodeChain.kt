@@ -20,7 +20,7 @@ object NodeChain {
         "AuthenticationClient", "Bgp4Client", "BlackHole", "ConnectionFisherClient", "ConnectionStripeClient", "ConnectionToPackets",
         "Disturber", "DomainResolver", "EncryptionClient", "EnetClient", "GnsClient", "HalfDuplexClient", "HeaderClient", "HttpClient",
         "HttpProxyClient", "HttpProxyServer", "JunkDatagramSender", "KcpClient", "KeepAliveClient", "LoggerTunnel", "MuxClient",
-        "ObfuscatorClient", "PacketsToStream", "QuicClient", "RealityClient", "Router", "RtmpClient", "Socks5Client", "Socks5Server",
+        "ObfuscatorClient", "PacketsToStream", "PreConnectClient", "QuicClient", "RealityClient", "Router", "RtmpClient", "Socks5Client", "Socks5Server",
         "SpeedLimit", "StreamFragmenter", "TcpConnector", "TcpListener", "TcpUdpConnector", "TcpUdpListener", "TlsClient", "TrojanClient",
         "UdpConnector", "UdpListener", "UdpOverTcpClient", "UserController", "VlessClient", "VmessClient", "WireGuardClient",
     )

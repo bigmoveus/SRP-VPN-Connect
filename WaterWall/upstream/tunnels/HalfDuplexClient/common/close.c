@@ -14,15 +14,13 @@ void halfduplexclientCloseChild(halfduplexclient_pair_t *pair, line_t **slot, bo
     lineRef(child);
     if (notify)
         tunnelUpStreamFin(entry, child);
-    if (lineIsAlive(child))
-        lineDestroy(child);
+    lineDestroy(child);
     lineUnref(child);
 }
 
 void halfduplexclientEndPair(halfduplexclient_pair_t *pair, const char *reason)
 {
-    if (pair->ending)
-        return;
+    assert(! pair->ending);
     pair->ending = true;
     line_t *main = pair->main;
     if (main != NULL)

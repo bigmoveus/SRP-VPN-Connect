@@ -4,11 +4,6 @@
 
 void tlsclientCloseLineBidirectional(tunnel_t *t, line_t *l)
 {
-    if (! lineIsAlive(l))
-    {
-        return;
-    }
-
     lineRef(l);
 
     tlsclient_lstate_t *ls = lineGetState(l, t);
@@ -232,7 +227,7 @@ bool tlsclientUpdateSourcePressure(tunnel_t *t, line_t *l)
         return false;
     }
     ls = lineGetState(l, t);
-    return ls->tunnel == t && ! ls->upstream_finished;
+    return ls->tunnel == t;
 }
 
 static bool tlsclientTryRetireShaping(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls)
@@ -276,15 +271,6 @@ static bool tlsclientTryRetireShaping(tunnel_t *t, line_t *l, tlsclient_lstate_t
 
 static bool tlsclientUpdateShapingBackpressure(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls)
 {
-    if (ls->shaping_retired)
-    {
-        return true;
-    }
-    if (ls->resources_released || ! ls->shaping_output.initialized)
-    {
-        return false;
-    }
-
     tlsclient_tstate_t *ts     = tunnelGetState(t);
     size_t              queued = tlsrecordshapingOutputQueueBytes(&ls->shaping_output);
 
@@ -340,10 +326,6 @@ bool tlsclientDrainShapedOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, 
         if (ls->shaping_retired)
         {
             return true;
-        }
-        if (! ls->shaping_output.initialized)
-        {
-            return false;
         }
         now_ms = wloopNowMS(getWorkerLoop(lineGetWID(l)));
     }
@@ -526,18 +508,14 @@ bool tlsclientFlushSslOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls)
         return false;
     }
 
-    ls = lineGetState(l, t);
-    if (ls->tunnel != t || ls->resources_released)
+    /* A pressure callback can release TLS resources on the live association. */
+    if (ls->resources_released)
     {
         return false;
     }
     if (ls->shaping_retired)
     {
         return true;
-    }
-    if (! ls->shaping_output.initialized)
-    {
-        return false;
     }
     if (tlsrecordshapingOutputQueueBytes(&ls->shaping_output) >= kTlsRecordShapingQueueHardLimit)
     {
@@ -700,10 +678,7 @@ bool tlsclientTunnelBeginTakeoverDrain(tunnel_t *t, line_t *l, sbuf_t **pending_
 
 static tlsclient_post_handshake_result_t tlsclientPostHandshakeClose(tunnel_t *t, line_t *l, bool fatal)
 {
-    if (lineIsAlive(l))
-    {
-        tlsclientCloseLineBidirectional(t, l);
-    }
+    tlsclientCloseLineBidirectional(t, l);
     return fatal ? kTlsClientPostHandshakeFatal : kTlsClientPostHandshakeClose;
 }
 
@@ -1023,10 +998,7 @@ void tlsclientTunnelstateDestroy(tlsclient_tstate_t *ts)
     }
     cJSON_Delete(ts->fragment_settings);
     ts->fragment_settings = NULL;
-    memoryFree(ts->fragment_node.name);
-    memoryFree(ts->fragment_node.type);
-    memoryFree(ts->fragment_node.next);
-    memoryZero(&ts->fragment_node, sizeof(ts->fragment_node));
+    nodeClearChild(&ts->fragment_node);
 
     tlsclientFreeSslContextPool(&ts->threadlocal_ssl_contexts);
     tlsclientFreeSslContextPool(&ts->threadlocal_ech_grease_inner_ssl_contexts);

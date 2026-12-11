@@ -6,15 +6,16 @@ void socks5clientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     socks5client_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->kind == kSocks5ClientLineKindUdpApplication)
+    assert(ls->kind != kSocks5ClientLineKindUdpControl && ls->kind != kSocks5ClientLineKindUdpRelay);
+    if (ls->phase == kSocks5ClientPhaseClosing)
     {
-        discard socks5clientForwardUdpApplicationPayload(t, l, ls, buf);
+        lineReuseBuffer(l, buf);
         return;
     }
 
-    if (ls->kind == kSocks5ClientLineKindUdpControl || ls->kind == kSocks5ClientLineKindUdpRelay)
+    if (ls->kind == kSocks5ClientLineKindUdpApplication)
     {
-        lineReuseBuffer(l, buf);
+        discard socks5clientForwardUdpApplicationPayload(t, l, ls, buf);
         return;
     }
 

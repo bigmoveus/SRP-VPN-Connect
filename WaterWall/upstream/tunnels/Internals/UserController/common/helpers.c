@@ -303,11 +303,7 @@ void usercontrollerSweepTimerCallback(wtimer_t *timer)
         }
 
         usercontroller_lstate_t *ls = usercontrollerGetLineState(t, line);
-        if (! ls->managed)
-        {
-            i += 1U;
-            continue;
-        }
+        assert(ls->registered && ls->managed);
 
         if (authenticationclientUserShouldClose(ts->auth_client_tunnel, &ls->handle, usercontrollerLocalTimeMS()))
         {
@@ -328,10 +324,7 @@ static void usercontrollerReleaseAccounting(tunnel_t *t, line_t *l, usercontroll
     }
 
     usercontroller_tstate_t *ts = tunnelGetState(t);
-    if (ls->registered)
-    {
-        usercontrollerUnregisterLine(t, l, ls);
-    }
+    usercontrollerUnregisterLine(t, l, ls);
     ls->managed = false;
     authenticationclientUserReleaseConnection(ts->auth_client_tunnel, &ls->handle, &ls->ip_key);
 }
@@ -341,7 +334,7 @@ void usercontrollerLinestateDestroy(tunnel_t *tunnel, line_t *line)
     usercontroller_lstate_t *state = usercontrollerGetLineState(tunnel, line);
     usercontrollerReleaseAccounting(tunnel, line, state);
     usercontrollerBandwidthDestroy(state);
-    memoryZeroAligned32(state, tunnelGetCorrectAlignedLineStateSize(sizeof(*state)));
+    lineZeroState(state, sizeof(*state));
 }
 
 static void usercontrollerFinishNeighbor(tunnel_t *t, line_t *l, bool next)
@@ -355,47 +348,32 @@ static void usercontrollerFinishNeighbor(tunnel_t *t, line_t *l, bool next)
 void usercontrollerCloseLine(tunnel_t *t, line_t *l, usercontroller_close_origin_t origin)
 {
     usercontroller_lstate_t *ls = usercontrollerGetLineState(t, l);
-    if (ls->phase == kUserControllerNotifyingOwner)
-    {
-        /* The creator initiated its own close during our first notification. */
-        if (origin != kUserControllerCloseInternal)
-            ls->phase = kUserControllerClosed;
-        return;
-    }
     if (ls->phase == kUserControllerFlushingToPrev || ls->phase == kUserControllerFlushingToNext)
     {
-        bool next = ls->phase == kUserControllerFlushingToNext;
+        /* Both shapers are quiesced. Only the receiver can send Finish during final Payload. */
+        assert(origin == (ls->phase == kUserControllerFlushingToNext ? kUserControllerCloseFromNext
+                                                                     : kUserControllerCloseFromPrev));
         usercontrollerLinestateDestroy(t, l);
-        if (origin == kUserControllerCloseInternal)
-            usercontrollerFinishNeighbor(t, l, next);
         return;
     }
     assert(ls->phase == kUserControllerOpen);
-    const bool owner_next = ls->started_from_next;
-    lineRef(l);
     if (origin == kUserControllerCloseInternal)
     {
+        const bool owner_next = ls->started_from_next;
         usercontrollerLinestateDestroy(t, l);
-        /* Notify the borrower first. A nested close can consume the owner's
-         * notification while its physical line remains logically alive. */
-        ls->phase = kUserControllerNotifyingOwner;
         usercontrollerFinishNeighbor(t, l, ! owner_next);
-        if (lineIsAlive(l) && ls->phase == kUserControllerNotifyingOwner)
-        {
-            ls->phase = kUserControllerClosed;
-            usercontrollerFinishNeighbor(t, l, owner_next);
-        }
+        usercontrollerFinishNeighbor(t, l, owner_next);
+        return;
     }
-    else
+
+    const bool next = origin == kUserControllerCloseFromPrev;
+    ls->phase       = next ? kUserControllerFlushingToNext : kUserControllerFlushingToPrev;
+    lineRef(l);
+    usercontrollerFlushAccepted(t, l, next);
+    if (lineIsAlive(l) && ls->phase != kUserControllerClosed)
     {
-        bool next = origin == kUserControllerCloseFromPrev;
-        ls->phase = next ? kUserControllerFlushingToNext : kUserControllerFlushingToPrev;
-        usercontrollerFlushAccepted(t, l, next);
-        if (lineIsAlive(l) && ls->phase != kUserControllerClosed)
-        {
-            usercontrollerLinestateDestroy(t, l);
-            usercontrollerFinishNeighbor(t, l, next);
-        }
+        usercontrollerLinestateDestroy(t, l);
+        usercontrollerFinishNeighbor(t, l, next);
     }
     lineUnref(l);
 }

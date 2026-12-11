@@ -143,29 +143,45 @@ void disturberPacketLineFinish(tunnel_t *t, line_t *l, disturber_payload_directi
 
 static void disturberCloseNormalLine(tunnel_t *t, line_t *l)
 {
-    disturber_lstate_t *ls = lineGetState(l, t);
-
+    disturber_lstate_t *ls             = lineGetState(l, t);
+    const bool          init_from_next = ls->init_from_next;
     disturberLinestateDestroy(l, ls);
 
-    tunnelNextUpStreamFinish(t, l);
-    tunnelPrevDownStreamFinish(t, l);
+    /* Finish the side that received Init before notifying the owner. */
+    if (init_from_next)
+    {
+        if (lineCallWithRef(l, tunnelPrevDownStreamFinish, t))
+        {
+            tunnelNextUpStreamFinish(t, l);
+        }
+    }
+    else if (lineCallWithRef(l, tunnelNextUpStreamFinish, t))
+    {
+        tunnelPrevDownStreamFinish(t, l);
+    }
 }
 
 void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_payload_direction_e direction)
 {
-    disturber_tstate_t           *ts       = tunnelGetState(t);
-    disturber_lstate_t           *ls       = lineGetState(l, t);
-    disturber_direction_lstate_t *dir_ls   = disturberGetDirectionState(ls, direction);
-    LineTaskFnWithBuf             forward  = disturberGetForwardPayloadFn(direction);
-    const char                   *dir_name = disturberDirectionName(direction);
+    disturber_tstate_t           *ts     = tunnelGetState(t);
+    disturber_lstate_t           *ls     = lineGetState(l, t);
+    disturber_direction_lstate_t *dir_ls = disturberGetDirectionState(ls, direction);
+    LineTaskFnWithBuf             forward =
+        direction == kDisturberPayloadDirectionUpstream ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload;
+    const char *dir_name = disturberDirectionName(direction);
 
+    if (! dir_ls->publication_open)
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
     if (! disturberDirectionIsEnabled(ts, direction))
     {
         forward(t, l, buf);
         return;
     }
 
-    if (! dir_ls->publication_open || dir_ls->is_deadhang)
+    if (dir_ls->is_deadhang)
     {
         lineReuseBuffer(l, buf);
         return;
@@ -231,7 +247,7 @@ void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_paylo
         }
         disturberScheduleForwardPayload(t, l, buf, direction);
 
-        discard lineCallWithRefWithBuf(l, forward, t, held_buf);
+        forward(t, l, held_buf);
         return;
     }
 
@@ -247,17 +263,15 @@ void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_paylo
 
     if (nonCryptoPercentGateStep(&dir_ls->payload_delay_gate))
     {
-        int delay_range = ts->delay_max_ms - ts->delay_min_ms + 1;
-        if (delay_range <= 0)
-        {
-            // Fallback safety for malformed runtime config.
-            delay_range = 1;
-        }
-        int delay_ms = ts->delay_min_ms + ((int) fastRand() % delay_range);
-        LOGD("Disturber: Delaying %s payload by %d ms (chance: %d%%)", dir_name, delay_ms, ts->chance_payload_delay);
+        const uint32_t delay_ms = fastRandRange32((uint32_t) ts->delay_min_ms, (uint32_t) ts->delay_max_ms);
+        LOGD("Disturber: Delaying %s payload by %u ms (chance: %d%%)",
+             dir_name,
+             (unsigned int) delay_ms,
+             ts->chance_payload_delay);
         /* Fault-injection delay traffic is intentionally lossy on refusal. */
-        const line_task_submit_result_e result = lineScheduleDelayedTaskWithBuf(l, forward, delay_ms, t, buf, NULL);
-        discard                         result;
+        const line_task_submit_result_e result =
+            lineScheduleDelayedTaskWithBuf(l, disturberGetForwardPayloadFn(direction), delay_ms, t, buf, NULL);
+        discard result;
         if (dup_buf != NULL)
         {
             disturberScheduleForwardPayload(t, l, dup_buf, direction);

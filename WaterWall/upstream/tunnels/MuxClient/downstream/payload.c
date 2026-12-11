@@ -60,20 +60,18 @@ static bool processFrameForChild(tunnel_t *t, line_t *parent_l, mux_frame_t *fra
 
     case kMuxFlagData:
         // LOGD("MuxClient: DownStreamPayload: Data frame received, cid: %u", frame->cid);
-        if (childRetainsData(child_ls))
+        if (child_ls->deferred_close.line != NULL || childRetainsData(child_ls))
         {
             lineRef(child_l);
             const bool parent_alive = muxclientQueueChildPayload(t, parent_l, ts, parent_ls, child_ls, frame_buffer);
-            if (parent_alive && lineIsAlive(child_l) && child_ls->is_child && child_ls->parent == parent_ls &&
-                child_ls->close_state == kMuxClientChildCloseOpen && ! child_ls->paused)
+            if (parent_alive && lineIsAlive(child_l) && child_ls->parent == parent_ls &&
+                child_ls->close_state == kMuxClientChildCloseOpen && ! child_ls->paused &&
+                child_ls->deferred_close.line == NULL)
                 discard muxclientDrainAttachedChild(t, parent_l, parent_ls, child_l, child_ls);
             lineUnref(child_l);
             return lineIsAlive(parent_l);
         }
-        if (! lineCallWithRefWithBuf(child_l, tunnelPrevDownStreamPayload, t, frame_buffer))
-        {
-            return lineIsAlive(parent_l);
-        }
+        tunnelPrevDownStreamPayload(t, child_l, frame_buffer);
         break;
 
     default:
@@ -112,8 +110,8 @@ static void processParentPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
         return;
     }
 
-    while (lineIsAlive(parent_l) && parent_ls->parent_state != NULL && ! parent_ls->parent_finishing &&
-           ! ts->worker_states[lineGetWID(parent_l)].quiescing)
+    while (lineIsAlive(parent_l) && ! parent_ls->parent_finishing &&
+           ! muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]))
     {
         muxclient_parent_state_t *state  = parent_ls->parent_state;
         splice_stream_t          *stream = state->read_stream;
@@ -144,6 +142,8 @@ static void processParentPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
             break;
         const bool finished = count == state->read_remaining;
         const bool deliver  = frame.flags == kMuxFlagData && ! state->discard_frame && count != 0;
+        if (deliver)
+            discard muxclientDeferOpenChildInput(t, child_ls);
         // A retaining child takes the rest of this frame as one queue entry once it has arrived.
         if (deliver && ! finished && childRetainsData(child_ls))
             break;
@@ -187,7 +187,7 @@ static void processParentPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
     }
 
     // Ready DATA chunks drain before checking the retained carrier suffix.
-    if (lineIsAlive(parent_l) && parent_ls->parent_state != NULL && isOverFlow(parent_ls->parent_state->read_stream))
+    if (lineIsAlive(parent_l) && isOverFlow(parent_ls->parent_state->read_stream))
         handleOverFlow(t, parent_l);
 }
 
@@ -196,15 +196,15 @@ static void receiveParentInput(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
 {
     muxclient_tstate_t *ts     = tunnelGetState(t);
     muxclient_lstate_t *parent = lineGetState(parent_l, t);
-    assert(! ts->worker_states[lineGetWID(parent_l)].quiescing && ! parent->parent_finishing);
+    assert(! muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) && ! parent->parent_finishing);
     lineRef(parent_l);
     ++parent->parent_state->receive_depth;
     processParentPayload(t, parent_l, buf);
-    if (lineIsAlive(parent_l) && parent->parent_state != NULL && ! parent->parent_finishing)
+    if (lineIsAlive(parent_l) && ! parent->parent_finishing)
     {
         assert(parent->parent_state->receive_depth != 0);
         --parent->parent_state->receive_depth;
-        if (! ts->worker_states[lineGetWID(parent_l)].quiescing)
+        if (! muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]))
             discard muxclientEnforceParentReceiveLimit(t, parent_l);
         muxclientSyncParentInput(t, parent_l);
     }
@@ -215,7 +215,8 @@ void muxclientTunnelDownStreamPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf
 {
     muxclient_tstate_t *ts     = tunnelGetState(t);
     muxclient_lstate_t *parent = lineGetState(parent_l, t);
-    if (UNLIKELY(ts->worker_states[lineGetWID(parent_l)].quiescing || parent->parent_finishing))
+    if (UNLIKELY(muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) ||
+                 parent->parent_finishing))
     {
         lineReuseBuffer(parent_l, buf);
         return;
@@ -227,7 +228,7 @@ void muxclientDeliverKeptChildData(tunnel_t *t, line_t *parent_l, muxclient_lsta
 {
     muxclient_tstate_t *ts     = tunnelGetState(t);
     muxclient_lstate_t *parent = lineGetState(parent_l, t);
-    if (ts->worker_states[lineGetWID(parent_l)].quiescing || parent->parent_finishing)
+    if (muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) || parent->parent_finishing)
         return;
     /* An active receive loop rereads the published frame after every callback and
      * delivers kept bytes itself, so a Resume nested in parent input leaves them to it. */

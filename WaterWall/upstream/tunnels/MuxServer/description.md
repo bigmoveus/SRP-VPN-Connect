@@ -406,6 +406,9 @@ BufferStream remain ordinary-only.
 
 ### Child idle lifetime
 
+If shutdown refuses the worker's child idle timer, the fresh Open is rejected
+before its service line is initialized.
+
 Open-only children expire after `initial-child-idle-timeout-ms`. The first
 nonempty incoming Data chunk or outgoing payload switches to the active timeout,
 and each later nonempty chunk or payload refreshes it. Control frames, Init/Est, and zero-length
@@ -522,10 +525,15 @@ If `MuxServer` receives a `Close` frame for a child:
 
 During normal operation, if a child finishes from the service-facing side, `MuxServer` sends a `Close` frame back on the parent line.
 
-During normal operation, if the parent transport line itself finishes, its borrowed MUX state is destroyed immediately. Already accepted child
-queues detach from it and drain independently under ordinary child Pause/Resume. `MuxServer` inventories these owned
-detached children per worker, rejects new outbound child data, and finishes/destroys each child after its queue drains.
-`detached-buffer-limit` bounds queue-capacity charge and `detached-child-limit` bounds child count per worker.
+When its parent transport is lost, `MuxServer` clears the borrowed parent's MUX
+state immediately. If several children are affected, or a child close on that parent is
+already in progress, the owner worker delivers child callbacks on a later turn. Each
+writable child receives its accepted bytes in order before Finish. A paused child
+counts toward the worker's `detached-buffer-limit` and `detached-child-limit` as
+soon as it detaches. Reaching either limit discards that child's backlog. An
+admitted paused child can drain on Resume. Mux rejects new outbound child data
+after parent loss. `MuxServer` owns the child lines and destroys each one when
+its close completes.
 
 #### Pause and resume behavior
 

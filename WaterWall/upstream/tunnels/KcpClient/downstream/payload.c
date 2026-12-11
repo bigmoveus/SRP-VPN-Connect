@@ -10,5 +10,5 @@ void kcpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
     ls->session->received_bytes += sbufGetLength(buf);
-    touSessionInput(ls->session->driver, buf);
+    kcpSessionInput(ls->session->driver, buf);
 }

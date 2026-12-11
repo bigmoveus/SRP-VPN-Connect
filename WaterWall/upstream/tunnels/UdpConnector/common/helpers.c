@@ -2,18 +2,12 @@
 
 #include "loggers/network_logger.h"
 
-local_idle_table_t *udpconnectorGetWorkerIdleTable(udpconnector_tstate_t *ts)
+local_idle_table_t *udpconnectorTryEnsureWorkerIdleTable(udpconnector_worker_pool_t *pool)
 {
-    assert(ts != NULL);
-    assert(ts->worker_pools != NULL);
-
-    const wid_t wid = getCurrentWorkerWID();
-    assert(wid < getWorkersCount());
-
-    udpconnector_worker_pool_t *pool = &ts->worker_pools[wid];
+    assert(currentThreadOwnsWorker(pool->wid));
     if (pool->idle_table == NULL)
     {
-        pool->idle_table = localIdleTableCreate(getWorkerLoop(wid));
+        pool->idle_table = localIdleTableTryCreate(getWorkerLoop(pool->wid));
     }
 
     return pool->idle_table;
@@ -21,10 +15,13 @@ local_idle_table_t *udpconnectorGetWorkerIdleTable(udpconnector_tstate_t *ts)
 
 local_idle_table_t *udpconnectorGetLineIdleTable(udpconnector_tstate_t *ts, line_t *l)
 {
-    assert(l != NULL);
-    assert(lineIsOnCurrentWorker(l));
-    discard l;
-    return udpconnectorGetWorkerIdleTable(ts);
+    local_idle_table_t *table = udpconnectorGetLineWorkerPool(ts, l)->idle_table;
+    if (UNLIKELY(table == NULL))
+    {
+        LOGF("UdpConnector: missing idle table for a registered line");
+        abortProgramNow(1);
+    }
+    return table;
 }
 
 void udpconnectorOnIdleConnectionExpire(local_idle_item_t *idle_udp)
@@ -33,17 +30,11 @@ void udpconnectorOnIdleConnectionExpire(local_idle_item_t *idle_udp)
     assert(ls != NULL && ls->tunnel != NULL && ls->line != NULL);
 
     idle_udp->userdata = NULL;
-    ls->idle_handle    = NULL; // mark as removed
-
-    tunnel_t *t = ls->tunnel;
-    line_t   *l = ls->line;
-
-    const bool worker_drain = idle_udp->table == NULL;
-    if (! worker_drain)
-    {
+    if (idle_udp->table == NULL)
+        ls->idle_handle = NULL; /* Worker drain has already unlinked the item. */
+    else
         LOGW("UdpConnector: expired 1 udp connection");
-    }
-    udpconnectorLineDetach(t, l, ls, worker_drain ? kUdpConnectorDetachWorkerDrain : kUdpConnectorDetachIdleExpire);
+    udpconnectorLineDetach(ls->tunnel, ls->line, ls, true);
 }
 
 bool udpconnectorQueueWrite(udpconnector_lstate_t *ls, buffer_queue_t *queue, sbuf_t **buf)
@@ -58,49 +49,4 @@ sbuf_t *udpconnectorPopWrite(udpconnector_lstate_t *ls, buffer_queue_t *queue)
     assert(queue->budget == &ls->write_budget);
     discard ls;
     return bufferqueuePopFront(queue);
-}
-
-size_t udpconnectorQueuedWriteBytes(udpconnector_lstate_t *ls)
-{
-    return bufferbudgetGetUsage(&ls->write_budget).bytes;
-}
-
-bool udpconnectorFlushWriteQueue(udpconnector_lstate_t *ls)
-{
-    line_t                 *line    = ls->line;
-    udpconnector_binding_t *binding = ls->fixed_binding != NULL ? ls->fixed_binding : ls->last_send_binding;
-    assert(binding != NULL && binding->active);
-
-    while (bufferqueueGetEntryCount(&ls->pause_queue) > 0)
-    {
-        sbuf_t *buf = udpconnectorPopWrite(ls, &ls->pause_queue);
-        if (! udpconnectorBindingCanSend(binding))
-        {
-            lineReuseBuffer(line, buf);
-            continue;
-        }
-        wioWriteDatagram(binding->socket->io, buf, &binding->peer_addr);
-        if (! lineIsAlive(line))
-            return false;
-    }
-    return true;
-}
-
-bool udpconnectorReplayWriteQueue(udpconnector_lstate_t *ls)
-{
-    tunnel_t *t = ls->tunnel;
-    line_t   *l = ls->line;
-
-    while (bufferqueueGetEntryCount(&ls->pause_queue) > 0)
-    {
-        sbuf_t *buf = udpconnectorPopWrite(ls, &ls->pause_queue);
-        udpconnectorTunnelUpStreamPayload(t, l, buf);
-
-        if (! lineIsAlive(l))
-        {
-            return false;
-        }
-    }
-
-    return true;
 }

@@ -88,16 +88,16 @@ void connectionfisherclientPumpClose(tunnel_t *t, line_t *child)
     wloop_t *loop = getWorkerLoop(lineGetWID(child));
     lineRef(child);
     ++ls->handoff_depth;
-    while (lineIsAlive(child) && closeDrainIsActive(&ls->close_drain))
+    while (lineIsAlive(child))
     {
         if (bufferqueueGetEntryCount(&ls->pending_up) == 0)
         {
             connectionfisherclientCloseChildLine(t, child, false);
             break;
         }
-        if (closeDrainTimeRemaining(&ls->close_drain) == 0 || ! wloopNormalDispatchAllowed(loop))
+        if (closeDrainTimeRemaining(&ls->close_drain) == 0)
         {
-            cancelCloseDrain(&ls->close_drain, "close drain deadline or worker admission ended");
+            cancelCloseDrain(&ls->close_drain, "close drain deadline ended");
             break;
         }
         if (ls->next_paused)
@@ -118,7 +118,7 @@ bool connectionfisherclientForwardToChild(tunnel_t *t, line_t *child, sbuf_t *bu
     lineRef(child);
     ++ls->handoff_depth;
     tunnelNextUpStreamPayload(t, child, buf);
-    if (lineIsAlive(child) && ls->role == kConnectionFisherClientRoleChild)
+    if (lineIsAlive(child))
     {
         --ls->handoff_depth;
         connectionfisherclientPumpClose(t, child);
@@ -136,8 +136,7 @@ bool connectionfisherclientFlushPendingToSelected(tunnel_t *t, line_t *main_l, l
     lineRef(main_l);
     lineRef(child_l);
     main_ls->pumping_up = true;
-    while (lineIsAlive(main_l) && lineIsAlive(child_l) && main_ls->role == kConnectionFisherClientRoleMain &&
-           main_ls->selected_child == child_l)
+    while (lineIsAlive(main_l) && lineIsAlive(child_l) && main_ls->selected_child == child_l)
     {
         connectionfisherclient_lstate_t *child_ls = lineGetState(child_l, t);
         if (child_ls->next_paused || bufferqueueGetEntryCount(&main_ls->pending_up) == 0)
@@ -145,8 +144,7 @@ bool connectionfisherclientFlushPendingToSelected(tunnel_t *t, line_t *main_l, l
         sbuf_t *buf = bufferqueuePopFront(&main_ls->pending_up);
         discard connectionfisherclientForwardToChild(t, child_l, buf);
     }
-    bool alive = lineIsAlive(main_l) && lineIsAlive(child_l) && main_ls->role == kConnectionFisherClientRoleMain &&
-                 main_ls->selected_child == child_l;
+    bool alive = lineIsAlive(main_l) && lineIsAlive(child_l) && main_ls->selected_child == child_l;
     if (alive)
     {
         main_ls->pumping_up = false;
@@ -159,7 +157,8 @@ bool connectionfisherclientFlushPendingToSelected(tunnel_t *t, line_t *main_l, l
     return alive;
 }
 
-static void connectionfisherclientCloseMainLineInternal(tunnel_t *t, line_t *main_l, bool send_downstream_finish)
+static void connectionfisherclientCloseMainLineInternal(tunnel_t *t, line_t *main_l, bool send_downstream_finish,
+                                                        line_t *failed_child)
 {
     if (! lineIsAlive(main_l))
     {
@@ -200,15 +199,18 @@ static void connectionfisherclientCloseMainLineInternal(tunnel_t *t, line_t *mai
         }
     }
 
-    /* Closing one child calls into the shared next-side tunnel and may
-     * synchronously close another child.  Retain the whole authoritative
-     * snapshot before the first callback so later entries cannot become stale
-     * pointers while this loop is in progress. */
+    /* A shared next-side tunnel can deliver data or Finish on another child
+     * during retirement. Detach every backlink before calling out and retain
+     * the children until their own notification or independent Finish. */
     for (uint32_t i = 0; children != NULL && i < child_count; ++i)
     {
         if (children[i] != NULL)
         {
             lineRef(children[i]);
+            connectionfisherclient_lstate_t *child_ls = lineGetState(children[i], t);
+            assert(child_ls->main_line == main_l);
+            child_ls->main_line = NULL;
+            lineUnref(main_l);
         }
     }
 
@@ -219,6 +221,17 @@ static void connectionfisherclientCloseMainLineInternal(tunnel_t *t, line_t *mai
 
     connectionfisherclientLinestateDestroyMain(main_ls);
 
+    if (failed_child != NULL)
+    {
+        /* Retire the child that triggered the failure first, after publishing
+         * the rest of the group's retirement. */
+        connectionfisherclient_lstate_t *child_ls = lineGetState(failed_child, t);
+        assert(children[child_ls->child_slot] == failed_child);
+        children[child_ls->child_slot] = NULL;
+        connectionfisherclientCloseChildLine(t, failed_child, false);
+        lineUnref(failed_child);
+    }
+
     if (children != NULL)
     {
         for (uint32_t i = 0; i < child_count; ++i)
@@ -228,10 +241,7 @@ static void connectionfisherclientCloseMainLineInternal(tunnel_t *t, line_t *mai
                 continue;
             }
 
-            if (lineIsAlive(children[i]))
-            {
-                connectionfisherclientCloseChildLine(t, children[i], false);
-            }
+            connectionfisherclientCloseChildLine(t, children[i], false);
             lineUnref(children[i]);
         }
 
@@ -264,12 +274,12 @@ static void connectionfisherclientCloseMainLineInternal(tunnel_t *t, line_t *mai
 
 void connectionfisherclientCloseMainLine(tunnel_t *t, line_t *main_l)
 {
-    connectionfisherclientCloseMainLineInternal(t, main_l, true);
+    connectionfisherclientCloseMainLineInternal(t, main_l, true, NULL);
 }
 
 void connectionfisherclientCloseMainLineFromUpstream(tunnel_t *t, line_t *main_l)
 {
-    connectionfisherclientCloseMainLineInternal(t, main_l, false);
+    connectionfisherclientCloseMainLineInternal(t, main_l, false, NULL);
 }
 
 static void connectionfisherclientCloseChildLineInternal(tunnel_t *t, line_t *child_l, bool force_close_main,
@@ -283,11 +293,7 @@ static void connectionfisherclientCloseChildLineInternal(tunnel_t *t, line_t *ch
     lineRef(child_l);
 
     connectionfisherclient_lstate_t *child_ls = lineGetState(child_l, t);
-    if (child_ls->role != kConnectionFisherClientRoleChild)
-    {
-        lineUnref(child_l);
-        return;
-    }
+    assert(child_ls->role == kConnectionFisherClientRoleChild);
 
     line_t  *main_l            = child_ls->main_line;
     uint32_t child_slot        = child_ls->child_slot;
@@ -299,23 +305,25 @@ static void connectionfisherclientCloseChildLineInternal(tunnel_t *t, line_t *ch
 
         if (main_ls->role == kConnectionFisherClientRoleMain)
         {
-            if (child_slot < main_ls->child_count && main_ls->child_lines[child_slot] == child_l)
+            assert(child_slot < main_ls->child_count && main_ls->child_lines[child_slot] == child_l);
+            assert(main_ls->open_child_count != 0);
+            should_close_main = should_close_main || main_ls->selected_child == child_l ||
+                                (main_ls->selected_child == NULL && main_ls->open_child_count == 1);
+
+            if (send_upstream_finish && should_close_main)
             {
-                main_ls->child_lines[child_slot] = NULL;
-                if (main_ls->open_child_count > 0)
-                {
-                    main_ls->open_child_count -= 1;
-                }
+                /* The next side may deliver data on other candidates during
+                 * the failed child's Finish. Retire their mapping first. */
+                connectionfisherclientCloseMainLineInternal(t, main_l, true, child_l);
+                lineUnref(child_l);
+                return;
             }
 
+            main_ls->child_lines[child_slot] = NULL;
+            main_ls->open_child_count -= 1;
             if (main_ls->selected_child == child_l)
             {
                 main_ls->selected_child = NULL;
-                should_close_main       = true;
-            }
-            else if (! should_close_main && main_ls->selected_child == NULL && main_ls->open_child_count == 0)
-            {
-                should_close_main = true;
             }
         }
     }
@@ -325,13 +333,10 @@ static void connectionfisherclientCloseChildLineInternal(tunnel_t *t, line_t *ch
     {
         tunnelNextUpStreamFinish(t, child_l);
     }
-    if (lineIsAlive(child_l))
-    {
-        lineDestroy(child_l);
-    }
+    lineDestroy(child_l);
     lineUnref(child_l);
 
-    if (should_close_main && main_l != NULL && lineIsAlive(main_l))
+    if (should_close_main && main_l != NULL)
     {
         connectionfisherclientCloseMainLine(t, main_l);
     }
@@ -416,6 +421,10 @@ bool connectionfisherclientSelectChild(tunnel_t *t, line_t *child_l)
             lineRef(candidate);
             losers[loser_count++]   = candidate;
             main_ls->child_lines[i] = NULL;
+            connectionfisherclient_lstate_t *candidate_ls = lineGetState(candidate, t);
+            assert(candidate_ls->main_line == main_l);
+            candidate_ls->main_line = NULL;
+            lineUnref(main_l);
         }
 
         main_ls->open_child_count = 1;
@@ -442,24 +451,12 @@ bool connectionfisherclientSelectChild(tunnel_t *t, line_t *child_l)
 
     for (uint32_t i = 0; i < loser_count; ++i)
     {
-        if (lineIsAlive(losers[i]))
-        {
-            connectionfisherclientCloseChildLine(t, losers[i], false);
-
-            if (! lineIsAlive(main_l))
-            {
-                goto cleanup;
-            }
-        }
+        connectionfisherclientCloseChildLine(t, losers[i], false);
+        if (! lineIsAlive(main_l))
+            goto cleanup;
     }
 
     if (! lineIsAlive(main_l) || ! lineIsAlive(child_l) || child_ls->main_line != main_l)
-    {
-        goto cleanup;
-    }
-
-    child_ls = lineGetState(child_l, t);
-    if (child_ls->role != kConnectionFisherClientRoleChild)
     {
         goto cleanup;
     }
@@ -478,10 +475,7 @@ bool connectionfisherclientSelectChild(tunnel_t *t, line_t *child_l)
     if (child_ls->child_handshake_complete)
         connectionfisherclientRetireReadStream(child_ls);
     main_ls->selecting_child = false;
-    if (! connectionfisherclientFlushPendingToSelected(t, main_l, child_l))
-        goto cleanup;
-
-    selected = lineIsAlive(main_l) && lineIsAlive(child_l);
+    selected                 = connectionfisherclientFlushPendingToSelected(t, main_l, child_l);
 
 cleanup:
     for (uint32_t i = 0; i < loser_count; ++i)
@@ -490,10 +484,7 @@ cleanup:
          * main. These losers were already detached from the main registry, so
          * the main close cannot find them; finish any survivor before dropping
          * the snapshot reference. */
-        if (lineIsAlive(losers[i]))
-        {
-            connectionfisherclientCloseChildLine(t, losers[i], false);
-        }
+        connectionfisherclientCloseChildLine(t, losers[i], false);
         lineUnref(losers[i]);
     }
     memoryFree(losers);

@@ -1,10 +1,9 @@
 #include "auth.h"
 #include "internal.h"
 
-static void vmessserverDetachRemoteFromClient(vmessserver_lstate_t *remote_ls)
+static void vmessserverUnregisterBackend(vmessserver_lstate_t *remote_ls)
 {
-    line_t               *client_line = remote_ls->client_line;
-    vmessserver_tstate_t *ts          = tunnelGetState(remote_ls->tunnel);
+    vmessserver_tstate_t *ts = tunnelGetState(remote_ls->tunnel);
     if (remote_ls->owned_prev != NULL)
         remote_ls->owned_prev->owned_next = remote_ls->owned_next;
     else
@@ -12,7 +11,12 @@ static void vmessserverDetachRemoteFromClient(vmessserver_lstate_t *remote_ls)
     if (remote_ls->owned_next != NULL)
         remote_ls->owned_next->owned_prev = remote_ls->owned_prev;
     remote_ls->owned_prev = remote_ls->owned_next = NULL;
+}
 
+static void vmessserverDetachRemoteFromClient(vmessserver_lstate_t *remote_ls)
+{
+    line_t *client_line = remote_ls->client_line;
+    vmessserverUnregisterBackend(remote_ls);
     if (client_line != NULL && remote_ls->client_line_ref_held)
     {
         /* The persistent association reference preserves allocation. If the
@@ -49,21 +53,15 @@ static void vmessserverDetachRemoteFromClient(vmessserver_lstate_t *remote_ls)
 
 static bool vmessserverHasTcpUpstreamPeer(const vmessserver_lstate_t *ls)
 {
-    return ls->line_kind == kVmessServerLineKindClient &&
-           (ls->phase == kVmessServerPhaseFallback || ls->phase == kVmessServerPhaseTcpConnecting ||
-            ls->phase == kVmessServerPhaseTcpEstablished);
+    /* Protected TCP uses a different, owned service line. Only raw fallback
+     * initializes a next-side peer on the borrowed wire line itself. */
+    return ls->line_kind == kVmessServerLineKindClient && ls->phase == kVmessServerPhaseFallback;
 }
 
 void vmessserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool close_next)
 {
     vmessserver_lstate_t *remote_ls = lineGetState(remote_l, t);
-
-    if (UNLIKELY(remote_ls->phase == kVmessServerPhaseClosing))
-    {
-        return;
-    }
-
-    remote_ls->phase = kVmessServerPhaseClosing;
+    assert(remote_ls->tunnel == t && remote_ls->line_kind == kVmessServerLineKindUdpRemote);
     lineRef(remote_l);
     /* Detach releases the persistent association reference. Retain the client
      * independently until the old remote is dead and permission is reconciled. */
@@ -76,15 +74,12 @@ void vmessserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool c
     vmessserverDetachRemoteFromClient(remote_ls);
     vmessserverLinestateDestroy(remote_ls);
 
-    if (close_next && LIKELY(lineIsAlive(remote_l)))
+    if (close_next)
     {
         tunnelNextUpStreamFinish(t, remote_l);
     }
 
-    if (LIKELY(lineIsAlive(remote_l)))
-    {
-        lineDestroy(remote_l);
-    }
+    lineDestroy(remote_l);
 
     if (client_l != NULL)
     {
@@ -95,7 +90,7 @@ void vmessserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool c
     lineUnref(remote_l);
 }
 
-static void vmessserverCloseOwnedUdpRemoteLine(tunnel_t *t, vmessserver_lstate_t *client_ls, bool close_next)
+static void vmessserverCloseOwnedUdpRemoteLine(tunnel_t *t, vmessserver_lstate_t *client_ls)
 {
     if (client_ls->packetaddr)
     {
@@ -125,21 +120,72 @@ static void vmessserverCloseOwnedUdpRemoteLine(tunnel_t *t, vmessserver_lstate_t
     }
     line_t *remote_l = client_ls->udp_remote_line;
 
-    if (remote_l == NULL || ! lineIsAlive(remote_l))
+    if (remote_l == NULL)
     {
         return;
     }
 
-    vmessserverCloseUdpRemoteLineInternal(t, remote_l, close_next);
+    vmessserverCloseUdpRemoteLineInternal(t, remote_l, true);
+}
+
+static void vmessserverCloseTcpServiceLine(tunnel_t *t, line_t *service, bool close_next)
+{
+    vmessserver_lstate_t *ls = lineGetState(service, t);
+    assert(ls->tunnel == t && ls->line_kind == kVmessServerLineKindTcpService);
+    lineRef(service);
+    line_t *client        = ls->client_line;
+    bool    notify_client = false;
+    if (client != NULL && lineIsAlive(client))
+    {
+        lineRef(client);
+        vmessserver_lstate_t *client_ls = lineGetState(client, t);
+        assert(client_ls->tunnel == t && client_ls->tcp_service_line == service);
+        client_ls->tcp_service_line = NULL;
+        client_ls->next_finished    = true;
+        notify_client               = client_ls->phase != kVmessServerPhaseClosing;
+    }
+    else
+        client = NULL;
+
+    vmessserverUnregisterBackend(ls);
+    if (ls->client_line_ref_held)
+        lineUnref(ls->client_line);
+    ls->client_line          = NULL;
+    ls->client_line_ref_held = false;
+    vmessserverLinestateDestroy(ls);
+    if (close_next)
+        tunnelNextUpStreamFinish(t, service);
+    lineDestroy(service);
+    lineUnref(service);
+
+    /* The exact service is already logically dead. Reentrant response output
+     * continues only on the independent borrowed wire line and its own FIFO. */
+    if (client != NULL)
+    {
+        if (notify_client && lineIsAlive(client))
+        {
+            vmessserver_lstate_t *client_ls = lineGetState(client, t);
+            if (client_ls->tunnel == t && client_ls->phase != kVmessServerPhaseClosing)
+                vmessserverFinishResponse(t, client);
+        }
+        lineUnref(client);
+    }
 }
 
 static void vmessserverCloseLine(tunnel_t *t, line_t *l, vmessserver_close_origin_t origin)
 {
     vmessserver_lstate_t *ls = lineGetState(l, t);
 
-    if (UNLIKELY(ls->line_kind == kVmessServerLineKindUdpRemote))
+    if (ls->line_kind == kVmessServerLineKindTcpService)
     {
-        vmessserverCloseUdpRemoteLineInternal(t, l, origin != kVmessServerCloseFromNext);
+        assert(origin != kVmessServerCloseFromPrev);
+        vmessserverCloseTcpServiceLine(t, l, origin == kVmessServerCloseInternal);
+        return;
+    }
+    if (ls->line_kind == kVmessServerLineKindUdpRemote)
+    {
+        assert(origin != kVmessServerCloseFromPrev);
+        vmessserverCloseUdpRemoteLineInternal(t, l, origin == kVmessServerCloseInternal);
         return;
     }
 
@@ -148,32 +194,16 @@ static void vmessserverCloseLine(tunnel_t *t, line_t *l, vmessserver_close_origi
         return;
     }
 
+    assert(origin != kVmessServerCloseFromNext || vmessserverHasTcpUpstreamPeer(ls));
     ls->prev_finished |= origin == kVmessServerCloseFromPrev;
     ls->next_finished |= origin == kVmessServerCloseFromNext;
-    if (origin == kVmessServerCloseFromNext && ls->crypto_ready)
-    {
-        /* Finish closes next immediately, but accepted replies still precede
-         * EOF. The current response/Est callback owns the eventual drain. */
-        if (ls->response_dispatching)
-        {
-            ls->finish_pending = true;
-            return;
-        }
-        if (bufferqueueGetEntryCount(&ls->pending_down) != 0)
-        {
-            ls->finish_pending = true;
-            discard vmessserverDrainResponse(t, l, true);
-            return;
-        }
-        if (! vmessserverSendTermination(t, l))
-            return;
-    }
     bool      close_next = ! ls->next_finished && vmessserverHasTcpUpstreamPeer(ls);
     bool      close_prev = ! ls->prev_finished;
     bool      use_target = ls->phase == kVmessServerPhaseFallback;
     tunnel_t *target     = use_target ? ((vmessserver_tstate_t *) tunnelGetState(t))->fallback_tunnel : NULL;
 
-    if (origin == kVmessServerCloseFromPrev && use_target && target != NULL)
+    assert(! use_target || target != NULL);
+    if (origin == kVmessServerCloseFromPrev && use_target)
     {
         vmessserverCloseFallbackFromUpstream(t, l, ls, target);
         return;
@@ -183,12 +213,14 @@ static void vmessserverCloseLine(tunnel_t *t, line_t *l, vmessserver_close_origi
     vmessserverReason(ls, kVmessServerReasonNormal);
     lineRef(l);
 
-    vmessserverCloseOwnedUdpRemoteLine(t, ls, origin != kVmessServerCloseFromNext);
+    if (ls->tcp_service_line != NULL)
+        vmessserverCloseTcpServiceLine(t, ls->tcp_service_line, true);
+    vmessserverCloseOwnedUdpRemoteLine(t, ls);
     vmessserverLinestateDestroy(ls);
 
     if (close_next && LIKELY(lineIsAlive(l)))
     {
-        if (use_target && target != NULL)
+        if (use_target)
         {
             tunnelUpStreamFin(target, l);
         }
@@ -231,11 +263,7 @@ void vmessserverTunnelstateDestroy(vmessserver_tstate_t *ts)
         ts->user_controller_tunnel = NULL;
     }
 
-    ts->user_controller_node.instance = NULL;
-    memoryFree(ts->user_controller_node.name);
-    memoryFree(ts->user_controller_node.type);
-    memoryFree(ts->user_controller_node.next);
-    memoryZero(&ts->user_controller_node, sizeof(ts->user_controller_node));
+    nodeClearChild(&ts->user_controller_node);
 
     for (uint32_t i = 0; i < ts->user_count; ++i)
     {

@@ -12,7 +12,7 @@ void vmessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    if (ls->line_kind == kVmessServerLineKindUdpRemote)
+    if (ls->line_kind == kVmessServerLineKindUdpRemote || ls->line_kind == kVmessServerLineKindTcpService)
     {
         line_t *client_l = ls->client_line;
 
@@ -23,8 +23,16 @@ void vmessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
 
-        lineRef(l);
         vmessserver_lstate_t *client = lineGetState(client_l, t);
+        /* Closing one backend can make another finish and flush its own
+         * admitted replies. The carrier has already closed reply admission. */
+        if (client->phase == kVmessServerPhaseClosing)
+        {
+            lineReuseBuffer(l, buf);
+            return;
+        }
+
+        lineRef(l);
         if (client->packetaddr)
         {
             const address_context_t *target  = &ls->udp_target;

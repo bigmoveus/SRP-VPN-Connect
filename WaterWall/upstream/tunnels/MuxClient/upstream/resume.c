@@ -5,7 +5,7 @@
 void muxclientTunnelUpStreamResume(tunnel_t *t, line_t *child_l)
 {
     muxclient_tstate_t *ts_shutdown = tunnelGetState(t);
-    if (ts_shutdown->worker_states[lineGetWID(child_l)].quiescing)
+    if (muxclientAdmissionClosedOnWorker(&ts_shutdown->worker_states[lineGetWID(child_l)]))
     {
         return;
     }
@@ -14,10 +14,17 @@ void muxclientTunnelUpStreamResume(tunnel_t *t, line_t *child_l)
 
     assert(child_ls->is_child);
 
-    child_ls->paused = false;
+    if (child_ls->close_state == kMuxClientChildCloseParentGonePending)
+    {
+        muxclientSetDetachedPaused(t, child_ls, false);
+        return;
+    }
+    if (child_ls->close_state == kMuxClientChildCloseLocalPending)
+        return;
 
     if (child_ls->close_state == kMuxClientChildCloseParentGoneDraining)
     {
+        muxclientSetDetachedPaused(t, child_ls, false);
         muxclient_child_drain_result_t result = muxclientDrainDetachedChild(t, child_l, child_ls);
         if (result == kMuxClientChildDrainReadyToFinish)
         {
@@ -26,23 +33,41 @@ void muxclientTunnelUpStreamResume(tunnel_t *t, line_t *child_l)
         return;
     }
 
+    child_ls->paused              = false;
     muxclient_lstate_t *parent_ls = child_ls->parent;
     if (parent_ls->parent_finishing || ! child_ls->open_frame_submitted)
     {
         return;
     }
 
-    line_t *parent_l = parent_ls->l;
+    if (child_ls->close_state == kMuxClientChildClosePeerDraining)
+    {
+        line_t *parent_l = parent_ls->l;
+        lineRef(parent_l);
+        discard muxclientAdvancePeerClose(t, parent_l, ts_shutdown, parent_ls, child_ls);
+        muxclientSyncParentInput(t, parent_l);
+        lineUnref(parent_l);
+        return;
+    }
+
+    muxclientResumeAttachedInput(t, child_ls);
+}
+
+void muxclientResumeAttachedInput(tunnel_t *t, muxclient_lstate_t *child_ls)
+{
+    muxclient_lstate_t *parent_ls = child_ls->parent;
+    line_t             *parent_l  = parent_ls->l;
     lineRef(parent_l);
-    muxclient_child_drain_result_t result = muxclientDrainAttachedChild(t, parent_l, parent_ls, child_l, child_ls);
-    if (result == kMuxClientChildDrainReadyToFinish && child_ls->close_state == kMuxClientChildClosePeerDraining)
+    muxclient_child_drain_result_t result =
+        muxclientDrainAttachedChild(t, parent_l, parent_ls, child_ls->l, child_ls);
+    if (result == kMuxClientChildDrainReadyToFinish)
     {
-        discard muxclientFinalizeAttachedPeerClose(t, parent_l, tunnelGetState(t), parent_ls, child_ls);
+        if (child_ls->close_state == kMuxClientChildClosePeerDraining)
+            discard muxclientAdvancePeerClose(t, parent_l, tunnelGetState(t), parent_ls, child_ls);
+        else
+            muxclientDeliverKeptChildData(t, parent_l, child_ls);
     }
-    else if (result == kMuxClientChildDrainReadyToFinish)
-    {
-        muxclientDeliverKeptChildData(t, parent_l, child_ls);
-    }
+    /* A drained child queue may let the parent read again (our parent-input pause, see muxclientSyncParentInput) */
     muxclientSyncParentInput(t, parent_l);
     lineUnref(parent_l);
 }

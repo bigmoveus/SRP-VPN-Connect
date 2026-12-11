@@ -430,6 +430,8 @@ selectable parents, not children. Expiry has approximately one-second resolution
 so a due probe or timeout may be handled about one second late, including when a
 configured duration is shorter. The first probe is due one `ping-interval` after
 transport Est and is sent at the first eligible expiry at or after that deadline.
+If shutdown refuses keepalive registration, the established parent continues
+without arming a new probe.
 Waiting for it does not make the parent suspect or block new children.
 Later probes obey `ping-interval`, and reply timing starts when a probe is sent. Only one
 probe is outstanding per parent. Ping/Pong has zero payload and uses CID bytes
@@ -667,12 +669,14 @@ A peer `Close` is ordered after earlier `Data` for the same `cid`. If the local 
 Finish only after the queue is empty and writable. Later frames for that closed `cid` are discarded while unrelated
 children on the parent continue normally.
 
-During normal operation, if the parent transport is lost, the parent line still closes immediately. Already accepted child-destined queues
-become child-only detached drains: writable children complete immediately, while paused children continue on later
-Resume without retaining or dereferencing the dead parent. New outbound child data is rejected in this state.
-`detached-buffer-limit` bounds the aggregate queue-capacity charge and `detached-child-limit` bounds the retained
-child count per worker. `MuxClient` borrows
-child lines, so their true source owners remain responsible for enumerating and finishing them during shutdown.
+When its parent transport is lost, `MuxClient` closes the parent line immediately.
+If several children are affected, or a child close on that parent is already in
+progress, the owner worker delivers child callbacks on a later turn. Each writable child receives its
+accepted bytes in order before Finish. A paused child counts toward the worker's
+`detached-buffer-limit` and `detached-child-limit` as soon as it detaches. Reaching
+either limit discards that child's backlog. An admitted paused child can drain on
+Resume. Mux rejects new outbound child data after parent loss. The source owns
+each child line and finishes it during shutdown.
 
 #### Buffering and overflow handling
 
