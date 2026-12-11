@@ -4,6 +4,9 @@ All notable changes to SRP VPN Connect are recorded here. Every commit adds its 
 
 ## Unreleased
 
+### Changed
+- The WaterWall documentation describes our server on the official 1.6.3 and the apps from build 53 and APK 1.2.0 (18): the installation steps download and check 1.6.3 (run again on the server on 11 December 2026), a short "Upgrading from 1.6.2" note says 1.6.3 reads 1.6.2's files as they are, and the Requirements page lists what ran again with 1.6.3 on both sides (the nine connection checks and one full-duplex transfer through each of the 58 chain kinds on the iPhone, a `PreConnectClient` profile made in the wave panel on the iPhone and on Android). The Configuration page has a section on `PreConnectClient` with the chain we tested, and the UI guide shows how to import a profile from a `ww://js/` or `ww://br/` link or a QR code, with a command that makes a `ww://br/` link and the messages of a broken link.
+
 ## 1.2.0 (53) - 2026-12-11
 
 ### Added

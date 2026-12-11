@@ -198,6 +198,17 @@
 
 <h2 id="import">Import JSON</h2>
 <p><strong>Import JSON</strong> reads a WaterWall <code>.json</code> file chosen with <strong>Choose File</strong> (the Files app, or on Android the system's file picker): plain JSON, or WaterWall's own syntax with <code>//</code> comments and <code>$name$</code> variables. A client file that starts with its own local SOCKS5 or HTTP proxy is taken too, with the app's input in that proxy's place; see <a href="configuration.html#waterwall-syntax">Files in WaterWall's own syntax</a>. Its <strong>IMPORT RULES</strong> say what the file needs. A file that passes shows its name and, under it, how many nodes are on its chain, for example <em>Example TLS chain: 3 nodes on the chain. Import replaces the profile's chain.</em> <strong>Import</strong> then replaces the chain of the profile you are editing.</p>
+<p id="import-link">Two more rows take the same profile as text. <strong>A ww:// link or JSON</strong> → <strong>Paste</strong> takes the text on the clipboard. <strong>QR code</strong> reads it from a QR code: on iPhone <strong>Scan</strong> offers <strong>Camera</strong> and <strong>Photo</strong>, and on Android the row has <strong>Camera</strong> and <strong>Photo</strong> itself. The app asks for the camera only when you choose Camera; a photo or a screenshot of the QR code works without it. The top row then names the source: <strong>Clipboard</strong>, <strong>QR code</strong> or <strong>QR code in a photo</strong>. The text may be any of these:</p>
+<table>
+  <thead><tr><th>Form</th><th>What it holds</th></tr></thead>
+  <tbody>
+    <tr><td>The JSON itself</td><td>The profile file's text, as <strong>Choose File</strong> would read it.</td></tr>
+    <tr><td><code>ww://js/</code> and the JSON</td><td>The JSON after the prefix, as it is or percent-encoded.</td></tr>
+    <tr><td><code>ww://br/</code> and the compressed JSON</td><td>The JSON compressed with Brotli and written in Base64URL without <code>=</code> padding: the shortest form, for QR codes and messages.</td></tr>
+  </tbody>
+</table>
+<p>The prefix may be in capitals, and spaces or line breaks around the text are ignored. After that the text goes through the same rules as a file, including the 1 MB limit, which also counts the JSON that a <code>ww://br/</code> link expands to. To make a <code>ww://br/</code> link from a profile file with the <code>brotli</code> command (macOS or Linux):</p>
+<pre data-label="Mac or Linux"><code class="language-bash">printf 'ww://br/%s\n' "$(brotli -q 11 -c profile.json | base64 | tr '+/' '-_' | tr -d '=\n')"</code></pre>
 <div class="shots">
   <figure>
     <img src="../assets/img/waterwall/import-ready.png" alt="Import JSON on iPhone with example-tls-chain.json chosen, the import rules, and the Import button" width="260" loading="lazy">
@@ -231,6 +242,12 @@
     <tr><td><em>Two nodes are named "&lt;name&gt;": every node needs a name of its own.</em></td><td>Rename one of them.</td></tr>
     <tr><td><em>Node N has no name.</em>, <em>Node "&lt;name&gt;" has no type.</em>, <em>The settings of node "&lt;name&gt;" are not a JSON object.</em>, <em>The next of node "&lt;name&gt;" is not a node name.</em>, <em>Node N is not a JSON object.</em></td><td>Each node needs a non-empty <code>name</code> and <code>type</code>; <code>settings</code> must be an object and <code>next</code> a string.</td></tr>
     <tr><td><em>The file is not valid JSON.</em>, <em>The file is not a WaterWall profile: it has no "nodes" list.</em>, <em>The file is not UTF-8 text.</em>, <em>The file is larger than 1 MB.</em>, <em>The file is larger than 1 MB with its variables filled in.</em>, <em>The file could not be read.</em></td><td>Choose a WaterWall JSON file. A <code>$name$</code> that is not closed, or one inside quotes, leaves the file invalid, and so does a number JSON cannot hold, such as <code>1e999</code>. The 1 MB limit also counts the values that the file's <code>variables</code> put in place of each <code>$name$</code>. Compressed files are not read.</td></tr>
+    <tr><td><em>There is no text to import.</em></td><td>The clipboard is empty or holds no text. Copy the link or the JSON first.</td></tr>
+    <tr><td><em>This WaterWall link is neither ww://js/ nor ww://br/.</em></td><td>The text starts with <code>ww://</code> but has another form. Ask the sender for a <code>ww://js/</code> or <code>ww://br/</code> link, or for the JSON.</td></tr>
+    <tr><td><em>The ww://br/ link is not valid Base64URL.</em>, <em>The ww://br/ link does not hold Brotli-compressed UTF-8 text of at most 1 MB.</em></td><td>The link is cut or changed, often when a message wraps or shortens it. Copy the whole link again, or use the QR code.</td></tr>
+    <tr><td><em>The config is larger than 1 MB.</em></td><td>The JSON of the link or the pasted text is over the limit.</td></tr>
+    <tr><td><em>No QR code was found in the photo.</em></td><td>Choose a sharper photo or a screenshot in which the whole QR code shows.</td></tr>
+    <tr><td><em>Camera access is off. Allow it in Settings → SRP VPN Connect, or scan the QR code from a photo.</em> (iPhone)</td><td>Turn on the camera for the app in the iPhone's Settings, or use <strong>Photo</strong>.</td></tr>
   </tbody>
 </table>
 <p>The example below is a complete file the app imports. Its nodes are listed out of order on purpose: the screen still shows <code>HintConnectionIN</code> → <code>TlsClient</code> → <code>TcpConnector</code>.</p>

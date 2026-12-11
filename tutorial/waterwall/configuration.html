@@ -15,7 +15,7 @@
 
 <div class="callout evidence">
   <span class="callout-title">Where this page comes from</span>
-  <p>The server file below was read from our test server on 21 November 2026, where WaterWall 1.6.0 runs it. The app side was read from the app's source code at commit <code>367e594c</code>. Which chains actually worked in our tests is on the <a href="scenarios/index.html">Verified Test Scenarios</a> pages; this page describes settings, not results.</p>
+  <p>The server file below was read from our test server on 21 November 2026, where WaterWall 1.6.0 runs it. The app side was read from the app's source code at commit <code>367e594c</code>; the node types the app runs, and <code>PreConnectClient</code>, from commit <code>2d1ca315</code> (build 53). Which chains actually worked in our tests is on the <a href="scenarios/index.html">Verified Test Scenarios</a> pages; this page describes settings, not results.</p>
 </div>
 
 <h2>Server configuration files</h2>
@@ -126,6 +126,7 @@ systemctl status waterwall.service --no-pager</code></pre>
     <tr><td><code>EnetClient</code></td><td><code>EnetServer</code></td><td>—</td></tr>
     <tr><td><code>GnsClient</code></td><td><code>GnsServer</code></td><td>—; each side sends at its own <code>send-rate</code>, 262144 bytes a second unless set</td></tr>
     <tr><td><code>RtmpClient</code></td><td><code>RtmpServer</code></td><td>—; the client's <code>tc-url</code> is an <code>rtmp://</code> or <code>rtmps://</code> address with a path</td></tr>
+    <tr><td><code>PreConnectClient</code></td><td><code>PreConnectServer</code></td><td>the server's <code>initial-idle-timeout-ms</code>, in <code>PreConnectServer</code> and in its <code>TcpListener</code>, must be longer than the client's <code>unused-timeout-ms</code>; see <a href="#preconnect">Ready connections</a></td></tr>
     <tr><td><code>ConnectionStripeClient</code></td><td><code>ConnectionStripeServer</code></td><td>the client's <code>connections</code> may not be more than the server's <code>max-connections</code></td></tr>
     <tr><td><code>HalfDuplexClient</code> with <code>upload</code> and <code>download</code></td><td>two <code>HalfDuplexServer</code> nodes, the second with <code>pair</code> naming the first</td><td>—</td></tr>
     <tr><td><code>PacketsToStream</code></td><td><code>StreamToPackets</code>, then <code>PacketsToConnection</code></td><td>—</td></tr>
@@ -145,6 +146,31 @@ systemctl status waterwall.service --no-pager</code></pre>
   <li><code>UdpListener</code> when it ends in <code>UdpConnector</code>: KCP, QUIC, ENet and GNS.</li>
 </ul>
 <p>The server chain ends with a connector to the internet, normally <code>TcpUdpConnector</code> as above. For a Raw IPv4 chain, the server turns the stream back into packets with <code>StreamToPackets</code> and <code>PacketsToConnection</code> before the connector.</p>
+
+<h2 id="preconnect">Ready connections: PreConnectClient</h2>
+<p><code>PreConnectClient</code>, new in WaterWall 1.6.3, keeps a few connections to the server open before they are needed. A new connection from the phone takes one of them, so it skips the TCP and TLS handshakes and its first bytes leave at once. When none is ready, the connection opens the normal way; it never waits for the pool. The app takes it from build 53 and APK 1.2.0 (18).</p>
+<p>Put it after the application node and before the node it should keep ready, and put <code>PreConnectServer</code> on the server in the matching place:</p>
+<table>
+  <thead><tr><th>Side</th><th>Chain</th></tr></thead>
+  <tbody>
+    <tr><td>Client (profile)</td><td><code>HintConnectionIN</code> → <code>VlessClient</code> → <code>PreConnectClient</code> → <code>TlsClient</code> → <code>TcpConnector</code></td></tr>
+    <tr><td>Server</td><td><code>TcpListener</code> → <code>TlsServer</code> → <code>PreConnectServer</code> → <code>VlessServer</code> → <code>TcpUdpConnector</code></td></tr>
+  </tbody>
+</table>
+<p>This is the pair we tested: the client with <code>"minimum-unused": 2</code> and <code>"unused-timeout-ms": 30000</code>, the server with <code>PreConnectServer</code> <code>"initial-idle-timeout-ms": 90000</code> and its <code>TcpListener</code> at 60000. The <code>VlessClient</code> has <code>"protocol": "dest_context-&gt;protocol"</code>, so the phone's UDP, such as DNS, goes through the chain too; UDP connections do not use the ready connections and open the normal way.</p>
+<table>
+  <thead><tr><th>Setting of <code>PreConnectClient</code></th><th>Meaning</th><th>Default</th></tr></thead>
+  <tbody>
+    <tr><td><code>minimum-unused</code></td><td>How many connections to keep ready or opening, 1 to 64</td><td>4</td></tr>
+    <tr><td><code>unused-timeout-ms</code></td><td>How long a ready connection is kept unused before it is closed and replaced</td><td>30000</td></tr>
+  </tbody>
+</table>
+<ul>
+  <li><strong>Where it may go.</strong> The nodes after <code>PreConnectClient</code> must not need the connection's own destination: the connection is opened before anyone asks for it. WaterWall refuses to start a profile with <code>VlessClient</code>, <code>VmessClient</code>, <code>TrojanClient</code>, <code>Socks5Client</code>, <code>Router</code> or <code>UserController</code> after it, or with a <code>TcpConnector</code> whose address comes from the connection. Put those before it.</li>
+  <li><strong>Timeouts.</strong> A ready connection sends nothing until it is taken. Keep the server's <code>initial-idle-timeout-ms</code>, in <code>PreConnectServer</code> and in the <code>TcpListener</code>, longer than the client's <code>unused-timeout-ms</code>, or the server closes ready connections before the client uses them.</li>
+  <li><strong>Without <code>PreConnectServer</code>.</strong> Each ready connection then also opens the server's next node, such as its connection to the destination, as soon as it arrives. <code>PreConnectServer</code> waits for the first bytes instead. A protocol where the server speaks first, such as SSH or SMTP, does not work behind <code>PreConnectServer</code>.</li>
+  <li><strong>Cost.</strong> Each ready connection is an open TCP and TLS connection to the server, also while the phone is idle.</li>
+</ul>
 
 <h2 id="packet-encryption">Packet Encryption on a Raw IPv4 chain</h2>
 <p>On a Raw IPv4 chain, an <code>EncryptionClient</code> in packet mode right after the <code>HintPacketIN</code> hint encrypts the TCP or UDP payload of each packet. This is the server side of our test chain, with no other layer; the address, certificate and password are examples. The client's <code>password</code> must be the same.</p>
@@ -230,12 +256,13 @@ systemctl status waterwall.service --no-pager</code></pre>
   <li>With Remote DNS (Fake IP) on, a <code>HintConnectionIN</code> chain and System VPN (TUN), <code>PacketsToConnection</code> answers DNS itself with placeholder addresses.</li>
   <li>A <code>HintPacketIN</code> profile sends the phone's own packets, from the address <code>10.44.0.4</code>. A server that checks the source address, such as a <code>WireGuardServer</code> peer's <code>allowedips</code>, must allow <code>10.44.0.4/32</code>.</li>
 </ul>
-<p>The app's WaterWall is WaterWall 1.6.0 with these node types, besides the input nodes above:</p>
+<p>From build 53 and APK 1.2.0 (18), the app's WaterWall is WaterWall 1.6.3 with these node types, besides the input nodes above:</p>
 <table>
   <thead><tr><th>Group</th><th>Node types</th></tr></thead>
   <tbody>
     <tr><td>Applications</td><td><code>VlessClient</code>, <code>VmessClient</code>, <code>TrojanClient</code>, <code>Socks5Client</code>, <code>HttpProxyClient</code>, <code>WireGuardClient</code></td></tr>
     <tr><td>Layers over a stream</td><td><code>TlsClient</code>, <code>RealityClient</code>, <code>EncryptionClient</code>, <code>HttpClient</code>, <code>RtmpClient</code>, <code>MuxClient</code>, <code>Bgp4Client</code>, <code>ObfuscatorClient</code>, <code>StreamFragmenter</code>, <code>HeaderClient</code>, <code>KeepAliveClient</code>, <code>ConnectionFisherClient</code>, <code>ConnectionStripeClient</code>, <code>HalfDuplexClient</code></td></tr>
+    <tr><td>Ready connections</td><td><code>PreConnectClient</code></td></tr>
     <tr><td>Transports over datagrams</td><td><code>QuicClient</code>, <code>KcpClient</code>, <code>EnetClient</code>, <code>GnsClient</code>, <code>UdpOverTcpClient</code>, <code>JunkDatagramSender</code></td></tr>
     <tr><td>Routing and names</td><td><code>Router</code>, <code>DomainResolver</code>, <code>BlackHole</code></td></tr>
     <tr><td>Packets</td><td><code>PacketsToStream</code>, <code>ConnectionToPackets</code></td></tr>
@@ -278,7 +305,7 @@ systemctl status waterwall.service --no-pager</code></pre>
     <tr><td>WireGuard</td><td>no chain: the profile becomes a <a href="../wireguard/index.html">WireGuard</a> profile</td></tr>
   </tbody>
 </table>
-<p>QUIC with the former Stream carrier is <code>QuicClient</code> → <code>UdpOverTcpClient</code> → <code>TcpConnector</code>, which is how WaterWall 1.6.0 carries QUIC over TCP; the server needs <code>UdpOverTcpServer</code> between its <code>TcpListener</code> and <code>QuicServer</code>. A QUIC profile that build 47 or APK 1.2.0 (12) converted still has the <code>carrier-mode</code> setting of WaterWall 1.5, which 1.6.0 refuses: the app takes it out, and adds the <code>UdpOverTcpClient</code> node where it was <code>stream</code>, when it reads the profile.</p>
+<p>QUIC with the former Stream carrier is <code>QuicClient</code> → <code>UdpOverTcpClient</code> → <code>TcpConnector</code>, which is how WaterWall carries QUIC over TCP since 1.6.0; the server needs <code>UdpOverTcpServer</code> between its <code>TcpListener</code> and <code>QuicServer</code>. A QUIC profile that build 47 or APK 1.2.0 (12) converted still has the <code>carrier-mode</code> setting of WaterWall 1.5, which 1.6.0 refuses: the app takes it out, and adds the <code>UdpOverTcpClient</code> node where it was <code>stream</code>, when it reads the profile.</p>
 <p>The connector is <code>UdpConnector</code> for KCP and for QUIC over UDP, <code>TcpUdpConnector</code> for SOCKS5 and for VLESS, VMess or Trojan over TLS without MUX, an HTTP layer or a fixed <code>protocol</code>, and <code>TcpConnector</code> otherwise. The UUID or password, the SNI and certificate check, the TLS fragmentation sizes (a <code>fragment</code> object in the <code>TlsClient</code> or <code>RealityClient</code>), the router rules and the resolver servers are node settings of that chain.</p>
 </main>
 <script src="../assets/js/nav.js"></script>

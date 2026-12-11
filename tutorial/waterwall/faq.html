@@ -22,7 +22,7 @@
 <p>No. SRP VPN Connect contains its own WaterWall client. You only install WaterWall on your server; see <a href="installation.html">Installation</a>.</p>
 
 <h3>Which WaterWall versions does this guide cover?</h3>
-<p>The official WaterWall 1.6.0 release on the server, and the iPhone and Android apps, which contain their own WaterWall built from 1.6.0. Results with other server programs are not covered. See <a href="requirements.html#versions-we-tested">Versions we tested</a>.</p>
+<p>The official WaterWall 1.6.3 release on the server, and the iPhone and Android apps, which contain their own WaterWall built from 1.6.3 from build 53 and APK 1.2.0 (18). The scenario pages were measured with 1.6.0 on both sides. Results with other server programs are not covered. See <a href="requirements.html#versions-we-tested">Versions we tested</a>.</p>
 
 <h3>Do I need a domain name and a certificate?</h3>
 <p>For chains with <code>TlsClient</code> or <code>QuicClient</code>, yes: the server needs a certificate, and with <code>verify</code> on it must be valid for the client's <code>sni</code>. Our server uses a free Let's Encrypt certificate. <code>RealityClient</code> and <code>EncryptionClient</code> chains do not use a certificate of your own.</p>
@@ -31,7 +31,7 @@
 <p><a href="getting-started.html">Getting Started</a> walks through VLESS over TLS step by step, with the server file and the profile file to import.</p>
 
 <h3>Can I import a <code>vless://</code> link or a QR code?</h3>
-<p>No. A WaterWall profile comes in as a plain WaterWall JSON file, with <a href="ui-guide.html#import">Import JSON</a>, or is built node by node. There are no share links, QR codes or export.</p>
+<p>Not a <code>vless://</code> link. A WaterWall profile comes in with <a href="ui-guide.html#import">Import JSON</a> as a WaterWall JSON file, as a <code>ww://js/</code> or <code>ww://br/</code> link that holds that JSON, or from a QR code of such a link (<a href="ui-guide.html#import-link">how</a>), or is built node by node. The app has no export.</p>
 
 <h3>Where are the server, UUID and SNI fields?</h3>
 <p>In the chain: the server's <code>address</code> and <code>port</code> are settings of the connector node, the UUID of <code>VlessClient</code>, the SNI of <code>TlsClient</code>. Open the profile, tap <strong>WaterWall</strong>, open the node and tap <strong>Edit node</strong>. A profile saved by an earlier version of the app was turned into its chain the first time the app read it; see <a href="ui-guide.html#converted">Profiles saved by earlier versions</a>.</p>
