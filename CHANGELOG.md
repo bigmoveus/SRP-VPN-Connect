@@ -4,6 +4,9 @@ All notable changes to SRP VPN Connect are recorded here. Every commit adds its 
 
 ## Unreleased
 
+### Changed
+- Documentation: the Aether and AmneziaWG pages name TestFlight build 54 and APK 1.2.0 (19) as the first releases with Custom SNI and the forks' new tags, with the release checks: on the iPhone a Release build of build 54's code connected over MASQUE HTTP/2 and HTTP/3 with a custom SNI, answered DNS over UDP and took four 10 MiB downloads; APK 1.2.0 (19) connected over both with the custom SNI on the Samsung.
+
 ## 1.2.0 (54) - 2026-12-12
 
 ### Added
