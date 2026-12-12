@@ -19,11 +19,11 @@
 </div>
 
 <h2 id="engine">The engine</h2>
-<p>Aether is a Cloudflare WARP client by CluvexStudio (<a href="https://github.com/CluvexStudio/Aether">github.com/CluvexStudio/Aether</a>, AGPL 3.0). The apps build our fork of it, tag <code>v2.4.0-srp.2</code> of <a href="https://github.com/bigmoveus/Aether">github.com/bigmoveus/Aether</a>: Aether 2.4.0 with these changes, each its own commit:</p>
+<p>Aether is a Cloudflare WARP client by CluvexStudio (<a href="https://github.com/CluvexStudio/Aether">github.com/CluvexStudio/Aether</a>, AGPL 3.0). The apps build our fork of it, tag <code>v2.4.0-srp.3</code> of <a href="https://github.com/bigmoveus/Aether">github.com/bigmoveus/Aether</a>: Aether's main branch of 11 December 2026 (2.4.0 and 98 later commits) with these changes, each its own commit:</p>
 <ul>
   <li>Uploads no longer stall the tunnel. Aether's network stack dropped the packets it sent whenever the queue to the MASQUE connection was full, and under an upload every connection of the tunnel backed off until nothing moved. The fork keeps them until there is room. We sent this change to Aether as <a href="https://github.com/CluvexStudio/Aether/pull/168">CluvexStudio/Aether#168</a>.</li>
   <li>The lines that name each connection's destination are at debug level, so the engine's log names no destination at its other levels.</li>
-  <li>The certificate pins of the MASQUE edges include Let's Encrypt's YE2 intermediate, which signs the certificates the edges now serve.</li>
+  <li>The certificate pins of the MASQUE edges include Let's Encrypt's YE2 intermediate, which signs the certificates the edges now serve, and a pin may match any certificate an edge sends, not only the edge's own.</li>
   <li>The apps run the engine through its C interface: there the fork installs the logger, so the log levels apply, and lets a tunnel ask for Tor.</li>
 </ul>
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # build_aether_android.sh ABI OUTPUT: builds libaether.so for Android from our fork of Aether (github.com/bigmoveus/Aether,
-# AGPL-3.0) at the commit iOS/Aether/build_aether.sh pins (tag v2.4.0-srp.2), with cargo-ndk as upstream's release
+# AGPL-3.0) at the commit iOS/Aether/build_aether.sh pins (tag v2.4.0-srp.3), with cargo-ndk as upstream's release
 # workflow builds its Android binaries (BoringSSL with a static libc++), and copies it to OUTPUT. Needs Rust (cargo),
 # cargo-ndk and the target (rustup target add aarch64-linux-android); the NDK is the one CMake builds with.
 set -euo pipefail

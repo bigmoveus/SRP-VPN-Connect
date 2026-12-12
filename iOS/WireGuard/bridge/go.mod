@@ -3,7 +3,7 @@ module srp/wg-bridge
 go 1.26.0
 
 require (
-	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20260828
+	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116
 	golang.org/x/sys v0.47.0
 	golang.zx2c4.com/wireguard v0.0.0-20261006164505-2631ce99a06f
 )
@@ -15,4 +15,4 @@ require (
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 )
 
-replace github.com/amnezia-vpn/amneziawg-go/v3 => github.com/bigmoveus/amneziawg-go/v3 v3.1.20260828-srp.1
+replace github.com/amnezia-vpn/amneziawg-go/v3 => github.com/bigmoveus/amneziawg-go/v3 v3.1.20261116-srp.1

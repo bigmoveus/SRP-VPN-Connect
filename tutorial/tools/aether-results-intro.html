@@ -27,6 +27,11 @@
 </div>
 <!-- provenance:end -->
 
+<div class="callout">
+  <span class="callout-title">The engine of 12 December 2026</span>
+  <p>On 12 December 2026 both apps moved to our fork's tag <code>v2.4.0-srp.3</code>, Aether's main branch of 11 December 2026 with the app's changes. The rows below are from the earlier tag. With the new engine we ran these again on the iPhone 12, as a Debug build: MASQUE over HTTP/3, over HTTP/2, WARP via Tor and Tor Only each connected, four 10 MiB downloads at once from Cloudflare's speed test arrived whole and an HTTPS request answered before and after them; a DNS query over UDP was answered with a Cloudflare address in the first three (Tor Only carries TCP only, so it had no answer there, as expected); and a session that ended was set up again by Auto Reconnect, with HTTPS answering 8.5 seconds later. All passed. On the Samsung Galaxy A55, with a release-signed APK of the same code, the default transport (Both, which went over HTTP/3), WARP via Tor (over HTTP/2, the log saying the tunnel was dialled through Tor) and Tor Only each connected; Cloudflare's trace page answered with <code>warp=on</code> in the first two and from a Tor exit in Tor Only, and a 10 MiB download arrived whole in each. In these runs the edges served the key that is pinned on its own, so the pin on Let's Encrypt's YE2 intermediate was checked only by the fork's unit test.</p>
+</div>
+
 <h2>How to read the results</h2>
 <table>
   <thead><tr><th>Label</th><th>Meaning</th></tr></thead>
