@@ -130,8 +130,8 @@ fun validationMessage(profile: Profile): String? {
     if (profile.isSsh) return sshValidationMessage(profile)
     if (profile.isOpenVpn) return openVpnValidationMessage(profile)
     if (profile.isWireGuard) return wireGuardValidationMessage(profile)
-    // Aether needs nothing entered: it connects to Cloudflare WARP by itself
-    if (profile.isAether) return null
+    // Aether needs nothing entered: it connects to Cloudflare WARP by itself; a Custom SNI must be a domain name
+    if (profile.isAether) return aetherValidationMessage(profile)
     // WaterWall: the chain's own checks, as on import
     return NodeChain.validationError(documentOf(profile))
 }

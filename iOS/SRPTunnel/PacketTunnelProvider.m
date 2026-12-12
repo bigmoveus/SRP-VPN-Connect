@@ -776,6 +776,7 @@ static uint64_t SRPFootprintBytes(void);
     ae.scanProfile = [v[@"ae_scan"] length] > 0 ? v[@"ae_scan"] : @"balanced";
     ae.licenseKey = license ?: [v[@"ae_license"] stringByRemovingPercentEncoding];
     ae.torMode = v[@"ae_tor"];
+    ae.masqueSNI = [v[@"custom_sni"] boolValue] && [v[@"sni"] length] > 0 ? [v[@"sni"] stringByRemovingPercentEncoding] : nil;
     ae.fragMode = [v[@"tls_frag"] integerValue];
     ae.fragMin = [v[@"tls_frag_first"] integerValue];
     ae.fragMax = [v[@"tls_frag_following"] integerValue];

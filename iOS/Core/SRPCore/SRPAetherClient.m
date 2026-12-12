@@ -205,7 +205,10 @@ static void SRPAMemoryUsage(void) {
     unsetenv("AETHER_MASQUE_H2_FRAGMENT");
     unsetenv("AETHER_MASQUE_H2_FRAGMENT_SIZE");
     unsetenv("AETHER_MASQUE_H2_FRAGMENT_SNI");
-    SSLogM(@"Aether: transport=%@ scan=%@ fragMode=%ld", _transport, _scanProfile, (long)_fragMode);
+    BOOL customSNI = _masqueSNI.length > 0 && ![_transport isEqualToString:@"wg"] && ![_torMode isEqualToString:@"only"];
+    if (customSNI) setenv("AETHER_MASQUE_SNI", _masqueSNI.UTF8String, 1); else unsetenv("AETHER_MASQUE_SNI");
+    SSLogM(@"Aether: transport=%@ scan=%@ fragMode=%ld sni=%@", _transport, _scanProfile, (long)_fragMode,
+           customSNI ? _masqueSNI : @"default");
     SSLogM(@"Aether: auto reconnect %@, retry times %@, on sleep %@", _autoReconnect ? @"on" : @"off",
            _retryTimes > 0 ? @(_retryTimes).stringValue : @"no limit", @[@"off", @"pause", @"stay"][MIN(MAX(_onSleep, 0), 2)]);
     dispatch_async(_worker, ^{

@@ -42,6 +42,8 @@ typedef void(^SRPAetherConnectedCallback)(void);
 /// tunnel is dialled through Tor, H2 carrier), or "only" (pure Tor exit —
 /// no WARP, no identity, mapped-DNS layout)
 @property (nonatomic, strong, nullable) NSString *torMode;
+/// Custom SNI: the domain name the MASQUE handshakes send in place of www.cloudflare.com (nil = the engine's default)
+@property (nonatomic, strong, nullable) NSString *masqueSNI;
 /// TLS ClientHello fragmentation for the MASQUE-H2 transport (the engine's
 /// fragment layer): 0 = off, 1 = auto (engine defaults + SNI split),
 /// 2 = manual (fragMin/fragMax byte range)

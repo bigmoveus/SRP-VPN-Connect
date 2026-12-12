@@ -25,6 +25,10 @@ internal const val AETHER_OPTIONS_LEAD =
     "Aether connects to Cloudflare WARP; no server or account is needed. Tor Only exits through the Tor network (no WARP); WARP via Tor " +
         "dials the tunnel through Tor (slow to connect). "
 
+internal const val AETHER_SNI_NOTE =
+    " Custom SNI puts another domain name in the ClientHello of the MASQUE handshakes, over HTTP/3 and HTTP/2, in place of " +
+        "www.cloudflare.com; Cloudflare's MASQUE servers answer every name with their own key, which the app checks."
+
 internal const val AETHER_FRAGMENT_NOTE =
     " MASQUE H2 runs over TCP+TLS (useful where QUIC/UDP is filtered); TLS Fragmentation splits the handshake's ClientHello into smaller " +
         "writes — Auto picks safe sizes and splits at the SNI, Manual sets the byte range."
@@ -42,6 +46,18 @@ internal fun aetherTransportTitle(transport: String) = AETHER_TRANSPORTS.firstOr
 internal fun aetherOffersFragmentation(profile: Profile) =
     profile.isAether && profile.aetherTor != "only" &&
         (profile.aetherTransport == "masque-h2" || profile.aetherTransport == "masque-both")
+
+/** Custom SNI acts on the MASQUE handshakes: H3, H2 or both, also via Tor, not WireGuard or Tor Only */
+internal fun aetherOffersSni(profile: Profile) = profile.isAether && profile.aetherTor != "only" && profile.aetherTransport != "wg"
+
+/** Aether's Custom SNI must be a domain name: the engine refuses an IP address or anything else at its start */
+internal fun isValidAetherSni(sni: String) =
+    sni.length <= 253 && '.' in sni && isValidCustomSni(sni) && !sni.substringAfterLast('.').all { it.isDigit() }
+
+/** The first reason an Aether profile cannot be saved yet, in the iOS editor's words; nothing else needs entering */
+internal fun aetherValidationMessage(profile: Profile): String? =
+    if (aetherOffersSni(profile) && profile.customSniEnabled && !isValidAetherSni(profile.customSni))
+        "Custom SNI must be a domain name, such as www.example.com, without a scheme, port, path or IP address." else null
 
 @Composable
 internal fun AetherSections(draft: Profile, onChange: (Profile) -> Unit, push: (EditorPage) -> Unit) {
@@ -64,7 +80,8 @@ internal fun AetherSections(draft: Profile, onChange: (Profile) -> Unit, push: (
         }
     }
     val fragment = aetherOffersFragmentation(draft)
-    val footer = AETHER_OPTIONS_LEAD + AETHER_OPTIONS_FOOTER + if (fragment) AETHER_FRAGMENT_NOTE else ""
+    val sni = aetherOffersSni(draft)
+    val footer = AETHER_OPTIONS_LEAD + AETHER_OPTIONS_FOOTER + (if (sni) AETHER_SNI_NOTE else "") + if (fragment) AETHER_FRAGMENT_NOTE else ""
     Section("OPTIONS", footer) {
         row { SwitchRow("Auto Reconnect", draft.autoReconnect) { onChange(draft.copy(autoReconnect = it)) } }
         if (draft.autoReconnect) {
@@ -72,6 +89,12 @@ internal fun AetherSections(draft: Profile, onChange: (Profile) -> Unit, push: (
         }
         row { SegmentRow("On Sleep", listOf("Off", "Pause", "Stay"), draft.onSleep) { onChange(draft.copy(onSleep = it)) } }
         row { SegmentRow("Log Level", listOf("Normal", "Expert", "Debug"), draft.logLevel) { onChange(draft.copy(logLevel = it)) } }
+        if (sni) {
+            row { SwitchRow("Enable Custom SNI", draft.customSniEnabled) { onChange(draft.copy(customSniEnabled = it)) } }
+            if (draft.customSniEnabled) {
+                row { TextFieldRow("SNI Hostname", draft.customSni, "www.cloudflare.com", keyboardType = KeyboardType.Uri) { onChange(draft.copy(customSni = it)) } }
+            }
+        }
         if (fragment) {
             row { SegmentRow("TLS Fragmentation", listOf("Off", "Auto", "Manual"), draft.tlsFragMode) { onChange(draft.copy(tlsFragMode = it)) } }
             if (draft.tlsFragMode == 2) {

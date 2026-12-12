@@ -64,12 +64,12 @@
 <h2 id="options">Options</h2>
 <div class="shots">
   <figure>
-    <img src="../assets/img/aether/options.png" alt="Options section on iPhone for a profile over HTTP/2: Auto Reconnect, Retry Times, On Sleep, Log Level and TLS Fragmentation Auto" width="260" loading="lazy">
-    <figcaption>The options of a profile over HTTP/2, on iPhone.</figcaption>
+    <img src="../assets/img/aether/options.png" alt="Options section on iPhone for a profile over HTTP/2: Retry Times, On Sleep, Log Level, Enable Custom SNI on with SNI Hostname www.example.com, and TLS Fragmentation Auto" width="260" loading="lazy">
+    <figcaption>The options of a profile over HTTP/2 with Custom SNI on, on iPhone.</figcaption>
   </figure>
   <figure>
-    <img src="../assets/img/aether/android/options.png" alt="The same options on Android" width="260" loading="lazy">
-    <figcaption>The same on Android.</figcaption>
+    <img src="../assets/img/aether/android/options.png" alt="The options on Android, taken before Custom SNI was added: the same rows without Enable Custom SNI and SNI Hostname" width="260" loading="lazy">
+    <figcaption>The options on Android, from before Custom SNI was added; the app now has Enable Custom SNI and SNI Hostname after Log Level there too.</figcaption>
   </figure>
 </div>
 <div class="table-scroll"><table>
@@ -78,6 +78,7 @@
     <tr><td>Auto Reconnect, Retry Times</td><td>The app counts as connected once a test connection through the tunnel went through. It sends one every 20 seconds, and one at once after a change of network. When the session ends, or two test connections in a row fail, the tunnel has stopped working. A test connection that fails while the tunnel is busy does not count: one after which at least 64 KB came back through the tunnel since the previous test. Auto Reconnect (on by default) then sets up a new session, 2 seconds after each failed attempt; Retry Times limits the attempts (empty means no limit). Before the first connection, the app makes one attempt, plus Retry Times more with Auto Reconnect. Without Auto Reconnect, the VPN ends with the reason. With the WireGuard transport, the app's WireGuard does this with its own handshake check, as for a WireGuard profile.</td></tr>
     <tr><td>On Sleep</td><td><strong>Stay</strong> (default) keeps the session while the device sleeps. <strong>Pause</strong> closes it and connects again on wake. <strong>Off</strong> closes it; on wake it connects again only with Auto Reconnect, otherwise the VPN ends with <em>The connection was closed while the device slept.</em></td></tr>
     <tr id="log"><td>Log Level</td><td>How much the connection log shows. <strong>Normal</strong>: the milestones: the transport, the options, the endpoint, the session, network changes, and why a connection ended. <strong>Expert</strong> adds a line for each test connection that went through, with the session's age and the bytes that went each way. <strong>Debug</strong> adds the engine's own lines and one for each connection through the tunnel. No level writes a key or the WARP+ license. Tap the status under the power button to open the log. When the app gives up on a connection, a line starting with <code>Aether: closing with reason:</code> says why.</td></tr>
+    <tr><td>Enable Custom SNI, SNI Hostname</td><td>Only with MASQUE (HTTP/3, HTTP/2 or both, also with WARP via Tor), not with WireGuard or Tor Only. With it on, the MASQUE handshakes send the domain name of <strong>SNI Hostname</strong> in their ClientHello in place of <code>www.cloudflare.com</code>, the engine's default; see <a href="configuration.html#settings">Configuration</a>. It must be a domain name, such as <code>www.example.com</code>: Save refuses an IP address, a scheme, a port or a path with <em>Custom SNI must be a domain name, such as www.example.com, without a scheme, port, path or IP address.</em> The connection log's first line names it, as <code>sni=</code>.</td></tr>
     <tr><td>TLS Fragmentation</td><td>Only with MASQUE on HTTP/2, or both, and not with Tor Only. It splits the ClientHello of the TLS handshake into smaller writes. <strong>Auto</strong> picks safe sizes and splits at the server name; <strong>Manual</strong> sets the range with <strong>Min Chunk</strong> and <strong>Max Chunk</strong> (bytes, 32 and 256 when empty).</td></tr>
   </tbody>
 </table></div>

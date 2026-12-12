@@ -384,7 +384,10 @@ static const NSInteger kFieldAetherLicense = 33;
         default:
             break;
     }
-    if (![self isSoftEther] && self.modal.customSniEnabled && ![NodeModel isValidCustomSni:self.modal.customSni]) {
+    if ([self aetherOffersSni] && self.modal.customSniEnabled && ![NodeModel isValidAetherSni:self.modal.customSni]) {
+        return @"Custom SNI must be a domain name, such as www.example.com, without a scheme, port, path or IP address.";
+    }
+    if (![self isSoftEther] && ![self isAether] && self.modal.customSniEnabled && ![NodeModel isValidCustomSni:self.modal.customSni]) {
         return @"Custom SNI must be a bare hostname, without a scheme, port, path or spaces.";
     }
     // Empty sizes mean the placeholders; larger ones would only be refused when connecting
@@ -556,6 +559,11 @@ static const NSInteger kFieldAetherLicense = 33;
 - (BOOL)aetherOffersFragmentation {
     return [self isAether] && ![self.modal.aetherTor isEqualToString:@"only"] &&
            ([self.modal.aetherTransport isEqualToString:@"masque-h2"] || [self.modal.aetherTransport isEqualToString:@"masque-both"]);
+}
+
+/// Custom SNI acts on the MASQUE handshakes: H3, H2 or both, also via Tor, not WireGuard or Tor Only
+- (BOOL)aetherOffersSni {
+    return [self isAether] && ![self.modal.aetherTor isEqualToString:@"only"] && ![self.modal.aetherTransport isEqualToString:@"wg"];
 }
 
 - (void)aetherTorChanged:(UISegmentedControl *)seg {
@@ -810,6 +818,9 @@ static const NSInteger kFieldAetherLicense = 33;
         // The options' rules (SRPAetherClient: test connections, attempts, sleep)
         NSString *options = @"Aether counts as connected once a test connection through the tunnel went through. When the session ends, or two test connections through it fail (one every 20 seconds, and one at once after a network change), it stopped working: Auto Reconnect sets up a new session and Retry Times limits the attempts (empty = no limit); before the first connection, Retry Times adds attempts. Off: the VPN disconnects with the reason. On Sleep: Off closes the session while the device sleeps and connects again at wake only with Auto Reconnect; Pause closes it and connects again at wake; Stay keeps it. Aether always uses the network the phone uses, so there is no Switch to Wi-Fi option.";
         NSString *base = [@"Aether connects to Cloudflare WARP; no server or account is needed. Tor Only exits through the Tor network (no WARP); WARP via Tor dials the tunnel through Tor (slow to connect). " stringByAppendingString:options];
+        if ([self aetherOffersSni]) {
+            base = [base stringByAppendingString:@" Custom SNI puts another domain name in the ClientHello of the MASQUE handshakes, over HTTP/3 and HTTP/2, in place of www.cloudflare.com; Cloudflare's MASQUE servers answer every name with their own key, which the app checks."];
+        }
         if ([self aetherOffersFragmentation]) {
             return [base stringByAppendingString:@" MASQUE H2 runs over TCP+TLS (useful where QUIC/UDP is filtered); TLS Fragmentation splits the handshake's ClientHello into smaller writes — Auto picks safe sizes and splits at the SNI, Manual sets the byte range."];
         }
@@ -917,8 +928,10 @@ static const NSInteger kFieldAetherLicense = 33;
             if ([self isAether]) {
                 // Auto Reconnect (+Retry Times when on), On Sleep, Log Level (+ TLS Fragmentation on the MASQUE-H2
                 // carrier); Aether follows the phone's network, so there is no Switch to Wi-Fi
+                // (+ Enable Custom SNI and its hostname on the MASQUE transports)
                 BOOL fragOK = [self aetherOffersFragmentation];
-                return (self.modal.autoReconnect ? 4 : 3) + (fragOK ? 1 + (self.modal.tlsFragMode == 2 ? 2 : 0) : 0);
+                NSInteger sniRows = [self aetherOffersSni] ? (self.modal.customSniEnabled ? 2 : 1) : 0;
+                return (self.modal.autoReconnect ? 4 : 3) + sniRows + (fragOK ? 1 + (self.modal.tlsFragMode == 2 ? 2 : 0) : 0);
             }
             if ([self isOpenConnect] || [self isSSH] || [self isOpenVPN]) {
                 // Auto Reconnect (+Retry Times when on), Switch to Wi-Fi,
@@ -1349,6 +1362,16 @@ static const NSInteger kFieldAetherLicense = 33;
                 return [self segmentCellWithTitle:@"Log Level" items:@[@"Normal", @"Expert", @"Debug"]
                                          selected:self.modal.logLevel action:@selector(logLevelChanged:) tag:kSegmentLogLevel];
             }
+            if ([self aetherOffersSni]) {
+                if (shifted == 4) {
+                    return [self switchCellWithTitle:@"Enable Custom SNI" on:self.modal.customSniEnabled tag:kSwitchCustomSni];
+                }
+                if (self.modal.customSniEnabled && shifted == 5) {
+                    return [self textCellWithTitle:@"SNI Hostname" text:self.modal.customSni placeholder:@"www.cloudflare.com"
+                                               tag:kFieldCustomSni keyboardType:UIKeyboardTypeURL secure:NO];
+                }
+                shifted -= self.modal.customSniEnabled ? 2 : 1;
+            }
             BOOL fragOK = [self aetherOffersFragmentation];
             if (fragOK && shifted == 4) {
                 return [self segmentCellWithTitle:@"TLS Fragmentation" items:@[@"Off", @"Auto", @"Manual"]
@@ -1370,8 +1393,7 @@ static const NSInteger kFieldAetherLicense = 33;
             // OPTIONS for the non-SSTP engines: Auto Reconnect (+Retry),
             // Switch to Wi-Fi, On Sleep, Log Level (+ TLS Fragmentation
             // only where an outer TLS handshake exists: OpenConnect,
-            // SoftEther, OpenVPN-stunnel). Aether has neither an outer TLS
-            // handshake nor SNI — "Disable TLS 1.0" does not apply to it.
+            // SoftEther, OpenVPN-stunnel). Aether has its own rows above.
             BOOL ar = self.modal.autoReconnect;
             NSInteger row = indexPath.row;
             if (row == 0) {

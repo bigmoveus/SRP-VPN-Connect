@@ -49,6 +49,15 @@ static NodeModel * modal = nil;
     return YES;
 }
 
++(BOOL)isValidAetherSni:(NSString*)sni {
+    NSString *label = @"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?";
+    NSString *pattern = [NSString stringWithFormat:@"^%@(\\.%@)+$", label, label];
+    if (sni.length == 0 || sni.length > 253 || [sni rangeOfString:pattern options:NSRegularExpressionSearch].location == NSNotFound) return NO;
+    // A numeric last label is an IP address, not a name
+    NSString *last = [sni componentsSeparatedByString:@"."].lastObject;
+    return [last rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound;
+}
+
 // The ivars, because getters such as nodeName and port give a fallback that a copy must not store.
 -(id)copyWithZone:(NSZone*)zone {
     NodeModel *copy = [[NodeModel allocWithZone:zone] init];

@@ -104,7 +104,9 @@ class AetherClient(
             AetherNative.setenv("ARTI_FS_DISABLE_PERMISSION_CHECKS", "true")
             listOf("AETHER_UPSTREAM", "AETHER_MASQUE_HTTP2", "AETHER_MASQUE_H2_FRAGMENT", "AETHER_MASQUE_H2_FRAGMENT_SIZE",
                 "AETHER_MASQUE_H2_FRAGMENT_SNI").forEach { AetherNative.setenv(it, null) }
-            ConnectionLog.m("Aether: transport=$transport scan=${profile.aetherScan} tor=$torMode fragMode=${profile.tlsFragMode}")
+            val sni = profile.customSni.takeIf { profile.customSniEnabled && it.isNotEmpty() && aetherOffersSni(profile) }
+            AetherNative.setenv("AETHER_MASQUE_SNI", sni)
+            ConnectionLog.m("Aether: transport=$transport scan=${profile.aetherScan} tor=$torMode fragMode=${profile.tlsFragMode} sni=${sni ?: "default"}")
             ConnectionLog.m("Aether: auto reconnect ${if (autoReconnect) "on" else "off"}, retry times ${if (retryTimes > 0) "$retryTimes" else "no limit"}, " +
                 "on sleep ${listOf("off", "pause", "stay")[onSleep.coerceIn(0, 2)]}")
             startPathMonitor()

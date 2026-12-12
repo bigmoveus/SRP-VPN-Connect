@@ -493,6 +493,8 @@ class ProfileStore internal constructor(
                 "on_sleep" to listOf("off", "pause", "stay")[saved.onSleep], "log_level" to listOf("normal", "expert", "debug")[saved.logLevel],
             )
             if (licenseRef.isNotEmpty()) stored["ae_license_ref"] = licenseRef
+            stored["custom_sni_enabled"] = saved.customSniEnabled
+            if (saved.customSni.isNotEmpty()) stored["sni"] = saved.customSni
             return stored
         }
         if (saved.isWireGuard) {

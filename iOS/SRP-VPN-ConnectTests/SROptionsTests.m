@@ -663,6 +663,18 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
     XCTAssertFalse([NodeModel isValidCustomSni:nil]);
 }
 
+- (void)testAetherSniIsADomainName {
+    for (NSString *name in @[@"www.example.com", @"consumer-masque.cloudflareclient.com", @"a.b", @"x1.example.com"]) {
+        XCTAssertTrue([NodeModel isValidAetherSni:name], @"%@", name);
+    }
+    // The engine refuses these at its start: an address, a single label, a scheme, a port, spaces, a bad label
+    for (NSString *name in @[@"1.1.1.1", @"104.16.0.1", @"localhost", @"https://www.example.com", @"www.example.com:443",
+                             @"www.example.com/", @"www example.com", @"-a.example.com", @"a..example.com", @"www.example.com.", @""]) {
+        XCTAssertFalse([NodeModel isValidAetherSni:name], @"%@", name);
+    }
+    XCTAssertFalse([NodeModel isValidAetherSni:nil]);
+}
+
 - (void)testCustomSniRoundTrip {
     NodeModel *m = [NodeModel new];
     m.server = @"203.0.113.10";
@@ -8273,6 +8285,8 @@ static NSString *const SRPWWShareBrotliLink = @"ww://br/oagPAGJRYMfCEBqNH4dByeYI
     NodeModel *h2 = profile(@"Example: Aether over HTTP/2");
     h2.aetherTransport = @"masque-h2";
     h2.tlsFragMode = 1;
+    h2.customSniEnabled = YES;
+    h2.customSni = @"www.example.com";
     NodeModel *torOnly = profile(@"Example: Aether, Tor only");
     torOnly.aetherTor = @"only";
 

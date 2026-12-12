@@ -4,6 +4,7 @@ import android.content.ContextWrapper
 import android.content.SharedPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -56,5 +57,23 @@ class AetherProfileTest {
         assertEquals(listOf("PUBLIC"), profiles.map { it.nodeId })
         assertEquals(listOf<Any?>("kept-keys"), deleted)
         assertFalse(saved, "ae_mode" in saved || "wg_" in saved)
+    }
+
+    @Test
+    fun keepsTheCustomSniAndRefusesAnythingButADomainName() {
+        val withSni = """{"type": "aether", "node_id": "SNI", "ae_transport": "masque-h2", "custom_sni_enabled": true, "sni": "www.example.com"}"""
+        val (profiles, saved) = load(withSni)
+
+        assertEquals(true to "www.example.com", profiles[0].customSniEnabled to profiles[0].customSni)
+        assertTrue(saved, "\"custom_sni_enabled\":true" in saved.replace(" ", "") && "\"sni\":\"www.example.com\"" in saved.replace(" ", ""))
+        assertEquals(null, aetherValidationMessage(profiles[0]))
+        // The engine refuses these at its start: an address, a single label, a scheme, a port, a bad label
+        listOf("1.1.1.1", "localhost", "https://www.example.com", "www.example.com:443", "-a.example.com", "a..example.com").forEach {
+            assertFalse(it, isValidAetherSni(it))
+            assertTrue(it, aetherValidationMessage(profiles[0].copy(customSni = it)) != null)
+        }
+        // WireGuard and Tor Only send no MASQUE handshake, so the field is neither shown nor checked there
+        assertEquals(null, aetherValidationMessage(profiles[0].copy(customSni = "1.1.1.1", aetherTransport = "wg")))
+        assertEquals(null, aetherValidationMessage(profiles[0].copy(customSni = "1.1.1.1", aetherTor = "only")))
     }
 }

@@ -214,7 +214,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Custom SNI (OPTIONS): when enabled, the TLS ClientHello carries
 /// customSni in the server_name extension (and the certificate is verified
 /// against it) while the TCP destination stays the Host field. Never
-/// DNS-resolved for connecting.
+/// DNS-resolved for connecting. Aether puts it in the MASQUE handshakes'
+/// ClientHello in place of www.cloudflare.com (AETHER_MASQUE_SNI).
 @property (nonatomic,assign) BOOL customSniEnabled;
 @property (nonatomic,copy,nullable) NSString * customSni;
 
@@ -231,6 +232,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Custom SNI validation: a bare DNS hostname — no scheme ("://"), no port
 /// (":"), no path ("/"), no whitespace.
 +(BOOL)isValidCustomSni:(NSString*)sni;
+/// Aether's Custom SNI must be a domain name: the engine refuses an IP address or anything else at its start
++(BOOL)isValidAetherSni:(NSString*)sni;
 
 @end
 
