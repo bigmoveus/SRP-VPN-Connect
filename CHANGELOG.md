@@ -4,6 +4,8 @@ All notable changes to SRP VPN Connect are recorded here. Every commit adds its 
 
 ## Unreleased
 
+## 1.2.0 (54) - 2026-12-12
+
 ### Added
 - Aether on iPhone and Android: **Enable Custom SNI** and **SNI Hostname** in OPTIONS, for MASQUE over HTTP/3, HTTP/2 or both (also with WARP via Tor), not WireGuard or Tor Only. The MASQUE handshakes then send that domain name in their ClientHello in place of www.cloudflare.com (the engine's `AETHER_MASQUE_SNI`), for networks that block the default name; Cloudflare's MASQUE edge serves the same pinned key for any name. Save refuses anything but a domain name, since the engine would refuse it at its start; the connection log names the SNI. Tested on 12 December 2026 with www.example.com: on the iPhone (Debug) over HTTP/2 and HTTP/3 with UDP DNS, four 10 MiB downloads and HTTPS; on the Samsung (release-signed APK) over HTTP/2 and HTTP/3 with Cloudflare's trace page and a site outside Cloudflare, 3 minutes over HTTP/2 without a new session, and Save refusing 1.1.1.1; unit tests on both apps. The ClientHello on the wire was not captured.
 
