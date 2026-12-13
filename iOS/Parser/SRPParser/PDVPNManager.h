@@ -203,14 +203,7 @@ typedef enum : NSUInteger {
 /// - Parameter router: routing configuration
 -(void)setRouterConfiguration:(nullable NSArray <NSDictionary *> *)router;
 
-/// Download speed test
-/// - Parameter progress: download speed stats
--(void)download:(YDDownloadProgress)progress;
 
-
-/// Upload speed test
-/// - Parameter progress: upload speed stats
--(void)upload:(YDUploadProgress)progress;
 
 @end
 

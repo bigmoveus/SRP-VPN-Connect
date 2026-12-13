@@ -224,6 +224,7 @@ sysctl -w "net.ipv4.tcp_rmem=4096 131072 6291456" "net.ipv4.tcp_wmem=4096 16384 
   <li>On your iPhone or iPad, install <strong>TestFlight</strong> from the App Store.</li>
   <li>Open the public beta link: <a href="https://testflight.apple.com/join/A1tAaYW4">testflight.apple.com/join/A1tAaYW4</a>.</li>
   <li>Tap <strong>Accept</strong>, then <strong>Install</strong>.</li>
+  <li>Open the app. From build 57, the first time it opens it shows <strong>Privacy</strong>: the app collects nothing and sends nothing to us, and the page names what goes where (your VPN servers, Cloudflare for Aether, the connectivity check, the camera only for QR codes). Tap <strong>I Agree</strong>; the page does not appear again, and the app does not connect before it.</li>
 </ol>
 <h3 id="install-the-app-android">Android</h3>
 <p>The Android app is not in a store yet. You build a test APK from the source on a computer with <a href="https://developer.android.com/studio">Android Studio</a>, which brings Java and the Android SDK. Gradle downloads the NDK and CMake versions it needs. The APK is signed with your computer's debug key and is meant for testing.</p>

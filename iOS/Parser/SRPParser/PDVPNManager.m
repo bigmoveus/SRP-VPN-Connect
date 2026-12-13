@@ -80,24 +80,6 @@ typedef void(^SRPCredentialReferencesCompletion)(NSSet<NSString *> *references);
     return __manager__;
 }
 
--(void)downloadMMDB{
-    NSURL *url = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:__groundID__];
-    url = [url URLByAppendingPathComponent:@"Library/mmdb"];
-    NSString *dest = [NSString stringWithFormat:@"%@/country.mmdb", url.path];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:dest]) {
-        [[NSURLSession sharedSession] downloadTaskWithURL:[NSURL URLWithString:@"https://imaodou.oss-cn-hangzhou.aliyuncs.com/GeoLite2-Country.mmdb"] completionHandler:^(NSURL * _Nullable location, NSURLResponse * _Nullable response, NSError * _Nullable error) {
-            if (location) {
-                NSLog(@"download success");
-                [[NSFileManager defaultManager] createDirectoryAtPath:url.path withIntermediateDirectories:YES attributes:nil error:&error];
-                [[NSFileManager defaultManager] moveItemAtURL:location toURL:[NSURL fileURLWithPath:dest] error:nil];
-            }
-            else {
-                NSLog(@"download failure: %@", error);
-            }
-        }];
-    }
-}
-
 +(NSString *)mmdb {
     NSURL *url = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:__groundID__];
     url = [url URLByAppendingPathComponent:@"Library/mmdb"];
@@ -1395,71 +1377,6 @@ static NSMutableDictionary *SRPWaterWallProviderOptions(NSDictionary *server, BO
     [_lock lock];
     [_cache removeObjectForKey:@(identifier)];
     [_lock unlock];
-}
-
-
--(void)download:(YDDownloadProgress)progress {
-    
-    NSString *__download_url__ = @"http://lax-ca-us-ping.vultr.com/vultr.com.1000MB.bin";
-    PDProgressSummer *summber = [[PDProgressSummer alloc] init];
-    summber.progress = progress;
-    summber.begin = [NSDate date].timeIntervalSince1970 * 1000;
-    NSURLSessionTask *downloadTask = [[NSURLSession sharedSession] dataTaskWithURL:[NSURL URLWithString:__download_url__] completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
-        if (error) {
-            NSLog(@"download error:%@", error);
-        }
-    }];
-    [self setSummber:downloadTask.taskIdentifier summer:summber];
-    [downloadTask addObserver:self forKeyPath:@"countOfBytesReceived" options:(NSKeyValueObservingOptionNew) context:nil];
-    [downloadTask resume];
-}
-
--(void)upload:(YDUploadProgress)progress {
-    NSError *error;
-    NSString *r = [NSString stringWithFormat:@"%@/Library/upload.bin", NSHomeDirectory()];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:r]){
-        [[NSFileManager defaultManager] createFileAtPath:r contents:nil attributes:nil];
-        NSFileHandle *handle = [NSFileHandle fileHandleForWritingToURL:[NSURL fileURLWithPath:r] error:&error];
-        long long t = 0;
-        while (true) {
-            t += 1024;
-            [handle writeData:[NSMutableData dataWithLength:1024]];
-            if (t >= 1024 * 1024 * 20) {
-                break;
-            }
-        }
-        [handle closeFile];
-        error = nil;
-    }
-    
-    PDProgressSummer *summber = [[PDProgressSummer alloc] init];
-    summber.progress = progress;
-    summber.begin = [NSDate date].timeIntervalSince1970 * 1000;
-    
-    CMHTTPRequestSerializer *serializer = [CMHTTPRequestSerializer serializer];
-    NSMutableURLRequest *request = [serializer multipartFormRequestWithMethod:@"POST" URLString:@"https://kkcloud.co/upload.php" parameters:nil constructingBodyWithBlock:^(id<CMMultipartFormData>  _Nonnull formData) {
-        [formData appendPartWithFileURL:[NSURL fileURLWithPath:r] name:@"file" error:nil];
-    } error:&error];
-    if (error) {
-        NSLog(@"multipartFormRequestWithMethod: %@", error);
-        return;
-    }
-    NSURLSessionDataTask *dataTask = [[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
-        if (error) {
-            NSLog(@"Upload Upload Request Error: %@", error);
-            return;
-        }
-        error = nil;
-        NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        NSLog(@"%@", str);
-        if (error) {
-            NSLog(@"Upload Upload Data Error: %@", error);
-            return;
-        }
-    }];
-    [self setSummber:dataTask.taskIdentifier summer:summber];
-    [dataTask addObserver:self forKeyPath:@"countOfBytesSent" options:NSKeyValueObservingOptionNew context:nil];
-    [dataTask resume];
 }
 
 

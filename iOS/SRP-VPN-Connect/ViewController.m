@@ -12,6 +12,80 @@
 #import <SRPCore/SRPWaterWallChainConfig.h>
 #import "SRPProfileLatencyTester.h"
 
+static NSString * const kSRPPrivacyNoticeAcceptedKey = @"SRPPrivacyNoticeAccepted";
+
+/// What the app sends where (App Store guideline 5.4): shown once before first use; I Agree is the only way on
+@interface SRPPrivacyNoticeViewController : UIViewController
+@property (nonatomic, copy, nullable) void (^onAgree)(void);
++ (NSString *)noticeText;
+@end
+
+@implementation SRPPrivacyNoticeViewController
+
++ (NSString *)noticeText {
+    return @"SRP VPN Connect is a VPN client: it connects to the VPN servers that you add or import. We run no VPN service and no server that receives your data.\n\n"
+           @"What we collect: nothing. The app has no account, analytics, advertising or tracking, and sends nothing to us.\n\n"
+           @"On this device: your profiles, passwords and connection logs stay on this device, the passwords in the Keychain. A log leaves the device only when you share it yourself.\n\n"
+           @"Your traffic: while you are connected, it goes to the server of the profile you chose, which handles it under its own privacy policy. To check the connection, the app sends a short request to Google's connectivity check (gstatic.com) through the VPN, and it measures the latency to your profiles' servers. A WaterWall profile with a GeoIP database address downloads that file from the address you entered.\n\n"
+           @"Aether: an Aether profile registers a free WARP device with Cloudflare, with a key the app creates on this device and no personal data, and your traffic then goes through Cloudflare under Cloudflare's privacy policy.\n\n"
+           @"Camera and photos: the camera is used only to read the QR code of a config you import, and a photo you pick only for the same. No picture is stored or sent.\n\n"
+           @"Tap I Agree to use the app.";
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    self.modalInPresentation = YES;
+
+    UILabel *title = [UILabel new];
+    title.text = @"Privacy";
+    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleLargeTitle];
+    title.adjustsFontForContentSizeCategory = YES;
+    title.accessibilityTraits = UIAccessibilityTraitHeader;
+
+    UITextView *text = [UITextView new];
+    text.text = [SRPPrivacyNoticeViewController noticeText];
+    text.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    text.adjustsFontForContentSizeCategory = YES;
+    text.editable = NO;
+    text.textContainerInset = UIEdgeInsetsZero;
+    text.textContainer.lineFragmentPadding = 0;
+    text.backgroundColor = UIColor.clearColor;
+
+    UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
+    style.title = @"I Agree";
+    style.buttonSize = UIButtonConfigurationSizeLarge;
+    UIButton *agree = [UIButton buttonWithConfiguration:style primaryAction:nil];
+    [agree addTarget:self action:@selector(agreeTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    for (UIView *view in @[title, text, agree]) {
+        view.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.view addSubview:view];
+    }
+    UILayoutGuide *guide = self.view.readableContentGuide;
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [title.topAnchor constraintEqualToAnchor:safe.topAnchor constant:24],
+        [title.leadingAnchor constraintEqualToAnchor:guide.leadingAnchor],
+        [title.trailingAnchor constraintEqualToAnchor:guide.trailingAnchor],
+        [text.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:16],
+        [text.leadingAnchor constraintEqualToAnchor:guide.leadingAnchor],
+        [text.trailingAnchor constraintEqualToAnchor:guide.trailingAnchor],
+        [agree.topAnchor constraintEqualToAnchor:text.bottomAnchor constant:16],
+        [agree.leadingAnchor constraintEqualToAnchor:guide.leadingAnchor],
+        [agree.trailingAnchor constraintEqualToAnchor:guide.trailingAnchor],
+        [agree.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
+    ]];
+}
+
+- (void)agreeTapped {
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:kSRPPrivacyNoticeAcceptedKey];
+    if (self.onAgree) self.onAgree();
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end
+
 @interface ViewController ()<UITableViewDelegate,UITableViewDataSource>
 
 @property (nonatomic,strong) SRPProfileLatencyTester *latencyTester;
@@ -145,7 +219,21 @@
 
 -(void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    [self showLastTunnelError];
+    if (![self presentPrivacyNoticeIfNeeded]) [self showLastTunnelError];
+}
+
+/// The privacy notice until the user agrees; YES while it stands in the way. Unit tests drive the screens themselves.
+-(BOOL)presentPrivacyNoticeIfNeeded {
+    if ([NSUserDefaults.standardUserDefaults boolForKey:kSRPPrivacyNoticeAcceptedKey]) return NO;
+    if (NSProcessInfo.processInfo.environment[@"XCTestConfigurationFilePath"] != nil) return NO;
+    if (self.presentedViewController != nil) return YES;   // the notice, or another screen: the next viewDidAppear or Connect shows it
+    SRPPrivacyNoticeViewController *notice = [SRPPrivacyNoticeViewController new];
+    notice.modalPresentationStyle = self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPad
+        ? UIModalPresentationFormSheet : UIModalPresentationFullScreen;
+    __weak typeof(self) weakSelf = self;
+    notice.onAgree = ^{ [weakSelf showLastTunnelError]; };
+    [self presentViewController:notice animated:YES completion:nil];
+    return YES;
 }
 
 -(void)applicationBecameActive:(NSNotification *)notification {
@@ -427,6 +515,7 @@ static NSString *const kSRPSavedLatencyKey = @"SRPProfileLatency";
         [[PDVPNManager sharedManager] disconnect];
         return;
     }
+    if ([self presentPrivacyNoticeIfNeeded]) return;
     NodeModel *selNode = [NodeModel shareInstance].selectNode;
     // Aether has no server, and a WaterWall chain names its own (a direct chain none)
     BOOL needsServerField = ![selNode.protocolType isEqualToString:@"aether"] && ![selNode.protocolType isEqualToString:@"waterwall"];

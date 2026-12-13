@@ -663,6 +663,47 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
     XCTAssertFalse([NodeModel isValidCustomSni:nil]);
 }
 
+// The privacy notice (guideline 5.4): what goes where, kept once agreed, not dismissed by a swipe
+- (void)testPrivacyNoticeNamesWhatGoesWhereAndAgreeingIsKept {
+    Class notice = NSClassFromString(@"SRPPrivacyNoticeViewController");
+    XCTAssertNotNil(notice);
+    NSString *text = ((NSString *(*)(id, SEL))objc_msgSend)(notice, @selector(noticeText));
+    for (NSString *part in @[@"What we collect: nothing", @"sends nothing to us", @"Keychain", @"registers a free WARP device with Cloudflare",
+                             @"gstatic.com", @"the camera is used only to read the QR code", @"No picture is stored or sent", @"Tap I Agree"]) {
+        XCTAssertTrue([text containsString:part], @"%@", part);
+    }
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    id before = [defaults objectForKey:@"SRPPrivacyNoticeAccepted"];
+    [defaults removeObjectForKey:@"SRPPrivacyNoticeAccepted"];
+    UIViewController *screen = [notice new];
+    __block BOOL agreed = NO;
+    [screen setValue:^{ agreed = YES; } forKey:@"onAgree"];
+    UIWindowScene *scene = (UIWindowScene *)UIApplication.sharedApplication.connectedScenes.anyObject;
+    UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
+    window.frame = scene.coordinateSpace.bounds;
+    window.rootViewController = screen;
+    window.hidden = NO;
+    [window layoutIfNeeded];
+    XCTAssertTrue(screen.modalInPresentation);
+    UIButton *agree = nil;
+    for (UIView *view in screen.view.subviews) {
+        if ([view isKindOfClass:UIButton.class]) agree = (UIButton *)view;
+    }
+    XCTAssertEqualObjects(agree.configuration.title, @"I Agree");
+    if (NSProcessInfo.processInfo.environment[@"SRP_PRIVACY_SCREENSHOT"]) {
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithBounds:window.bounds];
+        NSData *png = [renderer PNGDataWithActions:^(UIGraphicsImageRendererContext *context) {
+            [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:YES];
+        }];
+        [png writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"srp-privacy.png"] atomically:YES];
+    }
+    [agree sendActionsForControlEvents:UIControlEventTouchUpInside];
+    XCTAssertTrue(agreed);
+    XCTAssertTrue([defaults boolForKey:@"SRPPrivacyNoticeAccepted"]);
+    window.hidden = YES;
+    if (before) [defaults setObject:before forKey:@"SRPPrivacyNoticeAccepted"]; else [defaults removeObjectForKey:@"SRPPrivacyNoticeAccepted"];
+}
+
 // The HANDSHAKE PROXY section: only over HTTP/3 with Tor off, None or Manual, the rows of SoftEther's proxy
 - (void)testAetherHandshakeProxySection {
     NodeModel *model = [NodeModel new];
@@ -5007,14 +5048,14 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
     model.autoReconnect = YES;
     CreateVC *create = [self profileEditorHostForModel:model saved:[NSMutableArray new]];
     UITableViewController *editor = (UITableViewController *)[self profileEditorOfHost:create];
-    XCTAssertEqualObjects([self optionTitlesOfEditor:editor], (@[@"Auto Reconnect", @"Retry Times", @"On Sleep", @"Log Level"]));
+    XCTAssertEqualObjects([self optionTitlesOfEditor:editor], (@[@"Auto Reconnect", @"Retry Times", @"On Sleep", @"Log Level", @"Enable Custom SNI"]));
     NSString *footer = [editor tableView:editor.tableView titleForFooterInSection:4];
     XCTAssertTrue([footer hasPrefix:@"Aether connects to Cloudflare WARP"]);
     XCTAssertTrue([footer containsString:@"no Switch to Wi-Fi option"]);
     UISwitch *reconnect = [self optionControlTitled:@"Auto Reconnect" inEditor:editor];
     reconnect.on = NO;
     [reconnect sendActionsForControlEvents:UIControlEventValueChanged];
-    XCTAssertEqualObjects([self optionTitlesOfEditor:editor], (@[@"Auto Reconnect", @"On Sleep", @"Log Level"]));
+    XCTAssertEqualObjects([self optionTitlesOfEditor:editor], (@[@"Auto Reconnect", @"On Sleep", @"Log Level", @"Enable Custom SNI"]));
 
     NodeModel *h2 = [NodeModel new];
     [NSClassFromString(@"SRPProtocolViewController") applyProtocol:@"aether" toModel:h2];
@@ -5023,7 +5064,7 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
     h2.tlsFragMode = 2;
     CreateVC *h2Host = [self profileEditorHostForModel:h2 saved:[NSMutableArray new]];
     UITableViewController *h2Editor = (UITableViewController *)[self profileEditorOfHost:h2Host];
-    XCTAssertEqualObjects([self optionTitlesOfEditor:h2Editor], (@[@"Auto Reconnect", @"Retry Times", @"On Sleep", @"Log Level",
+    XCTAssertEqualObjects([self optionTitlesOfEditor:h2Editor], (@[@"Auto Reconnect", @"Retry Times", @"On Sleep", @"Log Level", @"Enable Custom SNI",
                                                                    @"TLS Fragmentation", @"Min Chunk (bytes)", @"Max Chunk (bytes)"]));
 
     // The server rows: what WARP takes, the first one opening the Transport screen; Tor Only keeps the Tor row alone
