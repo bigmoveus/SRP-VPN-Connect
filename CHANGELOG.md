@@ -4,6 +4,9 @@ All notable changes to SRP VPN Connect are recorded here. Every commit adds its 
 
 ## Unreleased
 
+### Changed
+- Documentation: the Aether pages name TestFlight build 55 and APK 1.2.0 (20) as the first releases with Aether 2.5.0 and several names in SNI Hostname, with the release checks: on the iPhone a Release build of build 55's code over MASQUE HTTP/2 with two names, HTTP/3 and Tor Only, each with four 10 MiB downloads; APK 1.2.0 (20) over HTTP/3 and HTTP/2 with two names on the Samsung.
+
 ## 1.2.0 (55) - 2026-12-13
 
 ### Changed
