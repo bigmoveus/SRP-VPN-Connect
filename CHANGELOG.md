@@ -8,6 +8,7 @@ All notable changes to SRP VPN Connect are recorded here. Every commit adds its 
 - Android: the same **Privacy** page the first time the app opens, covering the whole app until **I Agree**; an always-on VPN does not connect before it either. The text follows iPhone's, with the Android Keystore in place of the Keychain and no connectivity check (the Android app sends none). Unit test `PrivacyNoticeTest`.
 
 ### Changed
+- Android: version code 22 for APK 1.2.0 (22), the first APK with the Privacy page.
 - Documentation: the Aether pages name TestFlight build 56 and APK 1.2.0 (21) as the first releases with the handshake proxy, with the release checks: on the iPhone a Release build of build 56's code with the SOCKS5 proxy and without one (four 10 MiB downloads each), and APK 1.2.0 (21) on the Samsung through the proxy (`warp=on`, `loc=NL`, CacheFly and a 10 MiB download from Cloudflare's speed test).
 
 ## 1.2.0 (57) - 2026-12-13
