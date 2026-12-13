@@ -26,7 +26,7 @@
   <li>The certificate pins of the MASQUE edges include Let's Encrypt's YE2 intermediate, which signs the certificates the edges now serve, and a pin may match any certificate an edge sends, not only the edge's own.</li>
   <li>The apps run the engine through its C interface: there the fork installs the logger, so the log levels apply, and lets a tunnel ask for Tor.</li>
 </ul>
-<p>Two changes of Aether 2.5.0 act in the apps without a setting: every HTTP/3 connection starts with a STUN request, for networks that block UDP after a few packets, and the endpoint scan tries several Cloudflare names as the server name. Its other new options are not in the apps: the first handshake through another country (through Psiphon or a proxy) and the NAT64 exit country, which belongs to the gool mode the apps do not offer.</p>
+<p>Two changes of Aether 2.5.0 act in the apps without a setting: every HTTP/3 connection starts with a STUN request, for networks that block UDP after a few packets, and the endpoint scan tries several Cloudflare names as the server name. Its first handshake through another country is in the apps through a proxy you give, <strong>Handshake Proxy</strong> below, not through Psiphon. Its NAT64 exit country belongs to the gool mode the apps do not offer.</p>
 
 <h2 id="settings">The settings</h2>
 <div class="table-scroll"><table>
@@ -38,6 +38,7 @@
     <tr><td>WARP+ License</td><td>At connect time the app binds the key to the WARP device in use and checks the account type. An invalid key is refused by WARP, and the connection goes on with free WARP (case <code>ae-warp-plus-invalid-license</code>).</td></tr>
     <tr><td>Tor</td><td><strong>WARP via Tor</strong> reaches the WARP edge through Tor, over MASQUE on HTTP/2; the traffic still leaves the internet at Cloudflare. <strong>Tor Only</strong> leaves the internet at a Tor exit, without WARP. Tor needs a few seconds to half a minute more to connect: 5 to 25 seconds in our runs.</td></tr>
     <tr><td>Custom SNI</td><td>The MASQUE handshakes, over HTTP/3 and HTTP/2, put <code>www.cloudflare.com</code> in their ClientHello as the server name, and from Aether 2.5.0 the endpoint scan also tries other Cloudflare names (<code>cdnjs.cloudflare.com</code>, <code>imagedelivery.net</code>, <code>static.cloudflareinsights.com</code>, <code>developers.cloudflare.com</code>, <code>blog.cloudflare.com</code>, <code>speed.cloudflare.com</code>, <code>dash.cloudflare.com</code>) and keeps the one that answered. With <strong>Enable Custom SNI</strong> they use the domain name of <strong>SNI Hostname</strong> instead, for networks that block connections by these names; several names separated by commas, without spaces, are tried in turn. The app passes the field to the engine as <code>AETHER_MASQUE_SNI</code>. The connection still goes to a WARP edge, and the HTTP host of the request stays the same. On 12 December 2026 the MASQUE edge served the same pinned key for each of the five names we asked it for, so the app's check of that key holds with any name. WireGuard and Tor Only send no MASQUE handshake, so the setting does not apply to them.</td></tr>
+    <tr id="handshake-proxy"><td>Handshake Proxy</td><td>Cloudflare places the WARP exit in the country the connection was set up from. With <strong>Manual</strong>, the engine sets up each HTTP/3 connection through the HTTP CONNECT or SOCKS5 proxy given here, inside a MASQUE connection over HTTP/2 to a WARP edge, and then moves the QUIC connection to the phone's own network: the traffic goes direct, and the exit stays in the proxy's country. The proxy carries TCP only. The app passes it to the engine as <code>AETHER_HANDSHAKE_VIA</code>. Only with MASQUE (HTTP/3) and Tor Off; with HTTP/2, Both, WireGuard or Tor the section is hidden and nothing goes through the proxy. When the proxy refuses the connection or its password, the engine tries again through it and does not connect directly instead.</td></tr>
     <tr><td>TLS Fragmentation</td><td>Splits the ClientHello of the HTTP/2 connection's TLS handshake, for networks that block connections by the name in it.</td></tr>
   </tbody>
 </table></div>
@@ -53,6 +54,7 @@
 <h2 id="privacy">What stays private</h2>
 <ul>
   <li>The WARP+ license is kept in the Keychain on iPhone and in the app's encrypted store on Android. No log level writes it (cases <code>ae-warp-plus-invalid-license</code> and the <code>ae-*log*</code> cases check the logs for it).</li>
+  <li>The handshake proxy's password is kept the same way. The log says only whether the handshake went through a proxy (<code>handshake=proxy</code> or <code>handshake=direct</code>), not its address, username or password (checked in the logs of the runs in <a href="results.html">Test results</a>).</li>
 </ul>
 </main>
 <script src="../assets/js/nav.js"></script>

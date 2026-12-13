@@ -495,6 +495,14 @@ class ProfileStore internal constructor(
             if (licenseRef.isNotEmpty()) stored["ae_license_ref"] = licenseRef
             stored["custom_sni_enabled"] = saved.customSniEnabled
             if (saved.customSni.isNotEmpty()) stored["sni"] = saved.customSni
+            // The handshake proxy, in the other protocols' proxy keys; its password goes to the store
+            val proxyPasswordRef = stageSecret(saved.proxyPasswordRef, saved.proxyPassword)
+            stored["proxy_mode"] = if (saved.proxyMode == 1) "manual" else "none"
+            if (saved.proxyAddress.isNotEmpty()) stored["proxy_host"] = saved.proxyAddress
+            if (saved.proxyPort.isNotEmpty()) stored["proxy_port"] = saved.proxyPort
+            if (saved.proxyUsername.isNotEmpty()) stored["proxy_user"] = saved.proxyUsername
+            if (proxyPasswordRef.isNotEmpty()) stored["proxy_pass_ref"] = proxyPasswordRef
+            stored["proxy_type"] = saved.proxyType
             return stored
         }
         if (saved.isWireGuard) {

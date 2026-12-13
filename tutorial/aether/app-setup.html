@@ -61,6 +61,18 @@
   </figure>
 </div>
 
+<h2 id="handshake-proxy">Handshake proxy</h2>
+<p>With Transport <strong>MASQUE (HTTP/3)</strong> and Tor <strong>Off</strong>, the editor has a <strong>HANDSHAKE PROXY</strong> section between the WARP rows and the options. It is optional: with Mode <strong>None</strong> (default) the connection is set up directly. With <strong>Manual</strong>, each connection is set up through the proxy and then goes on over the phone's network, so the WARP exit is in the proxy's country while the traffic does not pass through the proxy; see <a href="configuration.html#handshake-proxy">Configuration</a>.</p>
+<div class="table-scroll"><table>
+  <thead><tr><th>Field</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td>Mode</td><td><strong>None</strong> or <strong>Manual</strong>.</td></tr>
+    <tr><td>Address, Port</td><td>The proxy's host name or IP address, without a scheme such as <code>socks5://</code>, and its port, 1 to 65535. Save refuses anything else: <em>Enter the proxy's host name or IP address without a scheme, and a port between 1 and 65535.</em></td></tr>
+    <tr><td>Type</td><td><strong>HTTP</strong> (HTTP CONNECT) or <strong>SOCKS5</strong>.</td></tr>
+    <tr><td>Username, Password</td><td>Optional; the password is sent only with a username. On iPhone the app keeps the password in the Keychain, on Android in its encrypted store.</td></tr>
+  </tbody>
+</table></div>
+
 <h2 id="options">Options</h2>
 <div class="shots">
   <figure>

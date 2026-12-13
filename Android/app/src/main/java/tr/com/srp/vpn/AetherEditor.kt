@@ -51,6 +51,30 @@ internal fun aetherOffersFragmentation(profile: Profile) =
 /** Custom SNI acts on the MASQUE handshakes: H3, H2 or both, also via Tor, not WireGuard or Tor Only */
 internal fun aetherOffersSni(profile: Profile) = profile.isAether && profile.aetherTor != "only" && profile.aetherTransport != "wg"
 
+/** The handshake proxy carries the first handshake of an HTTP/3 connection, so it needs MASQUE (HTTP/3) and Tor off */
+internal fun aetherOffersHandshakeProxy(profile: Profile) =
+    profile.isAether && profile.aetherTransport == "masque" && (profile.aetherTor.isEmpty() || profile.aetherTor == "off")
+
+internal const val AETHER_PROXY_FOOTER =
+    "The handshake proxy carries only the first handshake of each HTTP/3 connection: the connection is set up through the proxy and " +
+        "then moves to this network, so Cloudflare places the WARP exit in the proxy's country while the traffic goes direct. " +
+        "HTTP CONNECT or SOCKS5; only with MASQUE (HTTP/3) and Tor Off."
+
+/** Aether's handshake proxy: a host name or IP address (no scheme, path, user or space) and a port from 1 to 65535 */
+internal fun isValidAetherProxyAddress(address: String, port: String) =
+    address.isNotEmpty() && address.none { it in "/@[] \t\n" } && port.length in 1..5 && port.all { it.isDigit() } && port.toInt() in 1..65535
+
+/** The URL the engine takes in AETHER_HANDSHAKE_VIA; it splits at the last "@" and the first ":" and percent-decodes both parts */
+internal fun aetherHandshakeProxyUrl(type: String, host: String, port: String, username: String, password: String): String {
+    fun enc(value: String) = value.toByteArray().joinToString("") { b ->
+        val c = (b.toInt() and 0xff).toChar()
+        if (c.isLetterOrDigit() && c.code < 128 || c in "-._~") c.toString() else "%%%02X".format(b.toInt() and 0xff)
+    }
+    val credentials = if (username.isEmpty()) "" else enc(username) + (if (password.isNotEmpty()) ":" + enc(password) else "") + "@"
+    val endpoint = if (':' in host) "[$host]" else host   // an IPv6 address
+    return "${if (type == "socks5") "socks5" else "http"}://$credentials$endpoint:$port"
+}
+
 /** Aether's Custom SNI must be a domain name, or several separated by commas (the engine tries them in turn): the engine
  *  refuses an IP address or anything else at its start */
 internal fun isValidAetherSni(sni: String) = sni.isNotEmpty() && sni.split(',').all {
@@ -58,9 +82,15 @@ internal fun isValidAetherSni(sni: String) = sni.isNotEmpty() && sni.split(',').
 }
 
 /** The first reason an Aether profile cannot be saved yet, in the iOS editor's words; nothing else needs entering */
-internal fun aetherValidationMessage(profile: Profile): String? =
-    if (aetherOffersSni(profile) && profile.customSniEnabled && !isValidAetherSni(profile.customSni))
+internal fun aetherValidationMessage(profile: Profile): String? {
+    if (aetherOffersHandshakeProxy(profile) && profile.proxyMode == 1) {
+        if (profile.proxyAddress.isEmpty() || profile.proxyPort.isEmpty()) return "Enter the proxy address and port."
+        if (!isValidAetherProxyAddress(profile.proxyAddress, profile.proxyPort))
+            return "Enter the proxy's host name or IP address without a scheme, and a port between 1 and 65535."
+    }
+    return if (aetherOffersSni(profile) && profile.customSniEnabled && !isValidAetherSni(profile.customSni))
         "Custom SNI must be a domain name, such as www.example.com, or several separated by commas without spaces, and without a scheme, port, path or IP address." else null
+}
 
 @Composable
 internal fun AetherSections(draft: Profile, onChange: (Profile) -> Unit, push: (EditorPage) -> Unit) {
@@ -79,6 +109,18 @@ internal fun AetherSections(draft: Profile, onChange: (Profile) -> Unit, push: (
         row {
             SegmentRow("Tor", listOf("Off", "WARP via Tor", "Tor Only"), when (draft.aetherTor) { "only" -> 2; "reverse" -> 1; else -> 0 }) {
                 onChange(draft.copy(aetherTor = when (it) { 2 -> "only"; 1 -> "reverse"; else -> "off" }))
+            }
+        }
+    }
+    if (aetherOffersHandshakeProxy(draft)) {
+        Section("HANDSHAKE PROXY", AETHER_PROXY_FOOTER) {
+            row { SegmentRow("Mode", listOf("None", "Manual"), if (draft.proxyMode == 1) 1 else 0) { onChange(draft.copy(proxyMode = it)) } }
+            if (draft.proxyMode == 1) {
+                row { TextFieldRow("Address", draft.proxyAddress, "Required", keyboardType = KeyboardType.Uri) { onChange(draft.copy(proxyAddress = it)) } }
+                row { TextFieldRow("Port", draft.proxyPort, "Required", keyboardType = KeyboardType.Number) { onChange(draft.copy(proxyPort = it)) } }
+                row { SegmentRow("Type", listOf("HTTP", "SOCKS5"), if (draft.proxyType == "socks5") 1 else 0) { onChange(draft.copy(proxyType = if (it == 1) "socks5" else "http")) } }
+                row { TextFieldRow("Username", draft.proxyUsername, "Optional") { onChange(draft.copy(proxyUsername = it)) } }
+                row { TextFieldRow("Password", draft.proxyPassword, "Optional", secure = true) { onChange(draft.copy(proxyPassword = it)) } }
             }
         }
     }

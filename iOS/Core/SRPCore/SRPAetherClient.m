@@ -207,8 +207,12 @@ static void SRPAMemoryUsage(void) {
     unsetenv("AETHER_MASQUE_H2_FRAGMENT_SNI");
     BOOL customSNI = _masqueSNI.length > 0 && ![_transport isEqualToString:@"wg"] && ![_torMode isEqualToString:@"only"];
     if (customSNI) setenv("AETHER_MASQUE_SNI", _masqueSNI.UTF8String, 1); else unsetenv("AETHER_MASQUE_SNI");
-    SSLogM(@"Aether: transport=%@ scan=%@ fragMode=%ld sni=%@", _transport, _scanProfile, (long)_fragMode,
-           customSNI ? _masqueSNI : @"default");
+    // The handshake proxy hands an HTTP/3 connection over to this network, so H2, WireGuard and Tor do not take it
+    BOOL handoff = _handshakeProxy.length > 0 && [_transport isEqualToString:@"masque"] &&
+                   (_torMode.length == 0 || [_torMode isEqualToString:@"off"]);
+    if (handoff) setenv("AETHER_HANDSHAKE_VIA", _handshakeProxy.UTF8String, 1); else unsetenv("AETHER_HANDSHAKE_VIA");
+    SSLogM(@"Aether: transport=%@ scan=%@ fragMode=%ld sni=%@ handshake=%@", _transport, _scanProfile, (long)_fragMode,
+           customSNI ? _masqueSNI : @"default", handoff ? @"proxy" : @"direct");
     SSLogM(@"Aether: auto reconnect %@, retry times %@, on sleep %@", _autoReconnect ? @"on" : @"off",
            _retryTimes > 0 ? @(_retryTimes).stringValue : @"no limit", @[@"off", @"pause", @"stay"][MIN(MAX(_onSleep, 0), 2)]);
     dispatch_async(_worker, ^{
@@ -485,6 +489,20 @@ static NSString *SRPAetherPathName(nw_path_t path) {
     if ([name isEqualToString:@"none"]) return;   // nothing to test on; the next network brings a test
     _probeFailures = 0;
     [self probeLocked];
+}
+
++ (NSString *)handshakeProxyURLWithType:(NSString *)type host:(NSString *)host port:(NSString *)port
+                               username:(NSString *)username password:(NSString *)password {
+    // The engine splits the URL at the last "@" and the first ":" and percent-decodes both parts
+    NSCharacterSet *unreserved = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
+    NSString *credentials = @"";
+    if (username.length > 0) {
+        credentials = [username stringByAddingPercentEncodingWithAllowedCharacters:unreserved];
+        if (password.length > 0) credentials = [credentials stringByAppendingFormat:@":%@", [password stringByAddingPercentEncodingWithAllowedCharacters:unreserved]];
+        credentials = [credentials stringByAppendingString:@"@"];
+    }
+    NSString *endpoint = [host containsString:@":"] ? [NSString stringWithFormat:@"[%@]", host] : host;   // an IPv6 address
+    return [NSString stringWithFormat:@"%@://%@%@:%@", [type isEqualToString:@"socks5"] ? @"socks5" : @"http", credentials, endpoint, port];
 }
 
 - (void)configureMasqueCarrierLocked:(BOOL)h2 {

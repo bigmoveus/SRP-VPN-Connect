@@ -106,7 +106,12 @@ class AetherClient(
                 "AETHER_MASQUE_H2_FRAGMENT_SNI").forEach { AetherNative.setenv(it, null) }
             val sni = profile.customSni.takeIf { profile.customSniEnabled && it.isNotEmpty() && aetherOffersSni(profile) }
             AetherNative.setenv("AETHER_MASQUE_SNI", sni)
-            ConnectionLog.m("Aether: transport=$transport scan=${profile.aetherScan} tor=$torMode fragMode=${profile.tlsFragMode} sni=${sni ?: "default"}")
+            // The handshake proxy hands an HTTP/3 connection over to this network, so H2, WireGuard and Tor do not take it
+            val handoff = profile.proxyMode == 1 && profile.proxyAddress.isNotEmpty() && profile.proxyPort.isNotEmpty() && aetherOffersHandshakeProxy(profile)
+            AetherNative.setenv("AETHER_HANDSHAKE_VIA", if (handoff) aetherHandshakeProxyUrl(profile.proxyType, profile.proxyAddress,
+                profile.proxyPort, profile.proxyUsername, profile.proxyPassword) else null)
+            ConnectionLog.m("Aether: transport=$transport scan=${profile.aetherScan} tor=$torMode fragMode=${profile.tlsFragMode} sni=${sni ?: "default"} " +
+                "handshake=${if (handoff) "proxy" else "direct"}")
             ConnectionLog.m("Aether: auto reconnect ${if (autoReconnect) "on" else "off"}, retry times ${if (retryTimes > 0) "$retryTimes" else "no limit"}, " +
                 "on sleep ${listOf("off", "pause", "stay")[onSleep.coerceIn(0, 2)]}")
             startPathMonitor()

@@ -777,6 +777,13 @@ static uint64_t SRPFootprintBytes(void);
     ae.licenseKey = license ?: [v[@"ae_license"] stringByRemovingPercentEncoding];
     ae.torMode = v[@"ae_tor"];
     ae.masqueSNI = [v[@"custom_sni"] boolValue] && [v[@"sni"] length] > 0 ? [v[@"sni"] stringByRemovingPercentEncoding] : nil;
+    // The handshake proxy: the profile's manual proxy, its password from the Keychain
+    if ([v[@"proxy_mode"] isEqualToString:@"manual"] && [v[@"proxy_host"] length] > 0 && [v[@"proxy_port"] length] > 0) {
+        NSString *proxyPassword = [v[@"proxy_pass_ref"] length] > 0 ? [SRPKeychain passwordForKey:v[@"proxy_pass_ref"]] : nil;
+        ae.handshakeProxy = [SRPAetherClient handshakeProxyURLWithType:v[@"proxy_type"] host:[v[@"proxy_host"] stringByRemovingPercentEncoding]
+                                                                  port:v[@"proxy_port"] username:[v[@"proxy_user"] stringByRemovingPercentEncoding]
+                                                              password:proxyPassword];
+    }
     ae.fragMode = [v[@"tls_frag"] integerValue];
     ae.fragMin = [v[@"tls_frag_first"] integerValue];
     ae.fragMax = [v[@"tls_frag_following"] integerValue];

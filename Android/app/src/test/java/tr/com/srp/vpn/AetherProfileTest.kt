@@ -60,6 +60,40 @@ class AetherProfileTest {
     }
 
     @Test
+    fun keepsTheHandshakeProxyAndBuildsTheEngineUrl() {
+        val withProxy = """{"type": "aether", "node_id": "VIA", "ae_transport": "masque", "proxy_mode": "manual", "proxy_host": "192.0.2.1",
+            "proxy_port": "1080", "proxy_user": "me", "proxy_type": "socks5"}"""
+        val (profiles, saved) = load(withProxy)
+        val p = profiles[0]
+
+        assertEquals(listOf(1, "192.0.2.1", "1080", "me", "socks5"), listOf(p.proxyMode, p.proxyAddress, p.proxyPort, p.proxyUsername, p.proxyType))
+        val compact = saved.replace(" ", "")
+        assertTrue(saved, listOf("\"proxy_mode\":\"manual\"", "\"proxy_host\":\"192.0.2.1\"", "\"proxy_port\":\"1080\"",
+            "\"proxy_user\":\"me\"", "\"proxy_type\":\"socks5\"").all { it in compact })
+        assertEquals(null, aetherValidationMessage(p))
+        // The engine takes a scheme from the type row, so the address is a host only; the port is 1 to 65535
+        listOf("socks5://proxy.example.com" to "1080", "proxy.example.com/" to "80", "user@proxy.example.com" to "80", "proxy example.com" to "80",
+            "[2001:db8::1]" to "80", "" to "80", "proxy.example.com" to "", "proxy.example.com" to "0", "proxy.example.com" to "65536",
+            "proxy.example.com" to "80a", "proxy.example.com" to "-1").forEach { (address, port) ->
+            assertFalse("$address $port", isValidAetherProxyAddress(address, port))
+            assertTrue("$address $port", aetherValidationMessage(p.copy(proxyAddress = address, proxyPort = port)) != null)
+        }
+        assertTrue(isValidAetherProxyAddress("2001:db8::1", "1") && isValidAetherProxyAddress("proxy.example.com", "65535"))
+        // H2, Both, WireGuard and Tor take no handshake proxy, so the section is neither shown nor checked there
+        listOf(p.copy(aetherTransport = "masque-h2"), p.copy(aetherTransport = "masque-both"), p.copy(aetherTransport = "wg"),
+            p.copy(aetherTor = "reverse"), p.copy(aetherTor = "only")).forEach {
+            assertFalse(aetherOffersHandshakeProxy(it))
+            assertEquals(null, aetherValidationMessage(it.copy(proxyAddress = "")))
+        }
+        assertEquals("socks5://proxy.example.com:1080", aetherHandshakeProxyUrl("socks5", "proxy.example.com", "1080", "", ""))
+        assertEquals("http://u%20s:p%40ss%3Aw%2Frd%231%25@192.0.2.1:8080", aetherHandshakeProxyUrl("http", "192.0.2.1", "8080", "u s", "p@ss:w/rd#1%"))
+        assertEquals("http://me@[2001:db8::1]:1080", aetherHandshakeProxyUrl("http", "2001:db8::1", "1080", "me", ""))
+        assertEquals("socks5://%C3%BC:%C3%A7@h.example:1", aetherHandshakeProxyUrl("socks5", "h.example", "1", "ü", "ç"))
+        // A password without a username is not sent: SOCKS5 and HTTP both need the name
+        assertEquals("socks5://proxy.example.com:1080", aetherHandshakeProxyUrl("socks5", "proxy.example.com", "1080", "", "secret"))
+    }
+
+    @Test
     fun keepsTheCustomSniAndRefusesAnythingButADomainName() {
         val withSni = """{"type": "aether", "node_id": "SNI", "ae_transport": "masque-h2", "custom_sni_enabled": true, "sni": "www.example.com"}"""
         val (profiles, saved) = load(withSni)

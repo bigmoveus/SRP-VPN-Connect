@@ -663,6 +663,75 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
     XCTAssertFalse([NodeModel isValidCustomSni:nil]);
 }
 
+// The HANDSHAKE PROXY section: only over HTTP/3 with Tor off, None or Manual, the rows of SoftEther's proxy
+- (void)testAetherHandshakeProxySection {
+    NodeModel *model = [NodeModel new];
+    [NSClassFromString(@"SRPProtocolViewController") applyProtocol:@"aether" toModel:model];
+    model.aetherTransport = @"masque";
+    model.aetherTor = @"off";
+    CreateVC *host = [self profileEditorHostForModel:model saved:[NSMutableArray new]];
+    UITableViewController *editor = (UITableViewController *)[self profileEditorOfHost:host];
+    NodeModel *draft = [editor valueForKey:@"modal"];
+    UITableView *table = editor.tableView;
+    XCTAssertEqualObjects([editor tableView:table titleForHeaderInSection:3], @"HANDSHAKE PROXY");
+    XCTAssertEqual([editor tableView:table numberOfRowsInSection:3], 1);
+    XCTAssertTrue([[editor tableView:table titleForFooterInSection:3] hasPrefix:@"The handshake proxy carries only the first handshake"]);
+    UITableViewCell *modeCell = [editor tableView:table cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:3]];
+    UISegmentedControl *mode = nil;
+    for (UIView *view in @[modeCell.accessoryView ?: UIView.new, modeCell.contentView]) {
+        if ([view isKindOfClass:UISegmentedControl.class]) mode = (UISegmentedControl *)view;
+        for (UIView *sub in view.subviews) if ([sub isKindOfClass:UISegmentedControl.class]) mode = (UISegmentedControl *)sub;
+    }
+    XCTAssertEqual(mode.numberOfSegments, 2U);   // no PAC for the handshake
+
+    draft.proxyMode = 1;
+    XCTAssertEqual([editor tableView:table numberOfRowsInSection:3], 6);
+    NSMutableArray *titles = [NSMutableArray new];
+    for (NSInteger row = 0; row < 6; row++) {
+        UITableViewCell *cell = [editor tableView:table cellForRowAtIndexPath:[NSIndexPath indexPathForRow:row inSection:3]];
+        [titles addObject:cell.textLabel.text ?: @""];
+    }
+    XCTAssertEqualObjects(titles, (@[@"Mode", @"Address", @"Port", @"Type", @"Username", @"Password"]));
+    XCTAssertEqualObjects([editor validationMessage], @"Enter the proxy address and port.");
+    draft.proxyAddress = @"socks5://proxy.example.com";
+    draft.proxyPort = @"1080";
+    XCTAssertEqualObjects([editor validationMessage], @"Enter the proxy's host name or IP address without a scheme, and a port between 1 and 65535.");
+    draft.proxyAddress = @"proxy.example.com";
+    XCTAssertNil([editor validationMessage]);
+
+    // H2, Both, WireGuard and Tor send no handshake through it: the section goes and its rows are not checked
+    for (NSArray *setting in @[@[@"masque-h2", @"off"], @[@"masque-both", @"off"], @[@"wg", @"off"], @[@"masque", @"reverse"], @[@"masque", @"only"]]) {
+        draft.aetherTransport = setting[0];
+        draft.aetherTor = setting[1];
+        draft.proxyAddress = @"";
+        XCTAssertNil([editor tableView:table titleForHeaderInSection:3], @"%@", setting);
+        XCTAssertEqual([editor tableView:table numberOfRowsInSection:3], 0, @"%@", setting);
+        XCTAssertNil([editor validationMessage], @"%@", setting);
+    }
+}
+
+- (void)testAetherHandshakeProxyAddressAndURL {
+    XCTAssertTrue([NodeModel isValidAetherProxyAddress:@"proxy.example.com" port:@"1080"]);
+    XCTAssertTrue([NodeModel isValidAetherProxyAddress:@"192.0.2.1" port:@"65535"]);
+    XCTAssertTrue([NodeModel isValidAetherProxyAddress:@"2001:db8::1" port:@"1"]);
+    // The engine takes a scheme from the type row, so the address is a host only; the port is 1 to 65535
+    NSArray *bad = @[@[@"socks5://proxy.example.com", @"1080"], @[@"proxy.example.com/", @"80"], @[@"user@proxy.example.com", @"80"],
+                     @[@"proxy example.com", @"80"], @[@"[2001:db8::1]", @"80"], @[@"", @"80"], @[@"proxy.example.com", @""],
+                     @[@"proxy.example.com", @"0"], @[@"proxy.example.com", @"65536"], @[@"proxy.example.com", @"80a"], @[@"proxy.example.com", @"-1"]];
+    for (NSArray *pair in bad) {
+        XCTAssertFalse([NodeModel isValidAetherProxyAddress:pair[0] port:pair[1]], @"%@", pair);
+    }
+    XCTAssertEqualObjects([SRPAetherClient handshakeProxyURLWithType:@"socks5" host:@"proxy.example.com" port:@"1080" username:nil password:nil],
+                          @"socks5://proxy.example.com:1080");
+    XCTAssertEqualObjects([SRPAetherClient handshakeProxyURLWithType:@"http" host:@"192.0.2.1" port:@"8080" username:@"u s" password:@"p@ss:w/rd#1%"],
+                          @"http://u%20s:p%40ss%3Aw%2Frd%231%25@192.0.2.1:8080");
+    XCTAssertEqualObjects([SRPAetherClient handshakeProxyURLWithType:nil host:@"2001:db8::1" port:@"1080" username:@"me" password:nil],
+                          @"http://me@[2001:db8::1]:1080");
+    // A password without a username is not sent: SOCKS5 and HTTP both need the name
+    XCTAssertEqualObjects([SRPAetherClient handshakeProxyURLWithType:@"socks5" host:@"proxy.example.com" port:@"1080" username:@"" password:@"secret"],
+                          @"socks5://proxy.example.com:1080");
+}
+
 - (void)testAetherSniIsADomainName {
     for (NSString *name in @[@"www.example.com", @"consumer-masque.cloudflareclient.com", @"a.b", @"x1.example.com",
                              @"www.example.com,cdnjs.cloudflare.com"]) {

@@ -58,6 +58,13 @@ static NodeModel * modal = nil;
     return YES;
 }
 
++(BOOL)isValidAetherProxyAddress:(NSString*)address port:(NSString*)port {
+    NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"/@[] \t\n"];
+    if (address.length == 0 || [address rangeOfCharacterFromSet:bad].location != NSNotFound) return NO;
+    if (port.length == 0 || port.length > 5 || [port rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound) return NO;
+    return port.integerValue >= 1 && port.integerValue <= 65535;
+}
+
 +(BOOL)isValidAetherSniName:(NSString*)sni {
     NSString *label = @"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?";
     NSString *pattern = [NSString stringWithFormat:@"^%@(\\.%@)+$", label, label];

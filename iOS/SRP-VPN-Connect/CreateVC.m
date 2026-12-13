@@ -367,10 +367,13 @@ static const NSInteger kFieldAetherLicense = 33;
             return @"Enable at least one authentication method.";
         }
     }
-    switch (self.modal.proxyMode) {
+    switch ([self isAether] && ![self aetherOffersHandshakeProxy] ? 0 : self.modal.proxyMode) {
         case 1: // Manual: proxy address + port required
             if (self.modal.proxyAddress.length == 0 || self.modal.proxyPort.length == 0) {
                 return @"Enter the proxy address and port.";
+            }
+            if ([self isAether] && ![NodeModel isValidAetherProxyAddress:self.modal.proxyAddress port:self.modal.proxyPort]) {
+                return @"Enter the proxy's host name or IP address without a scheme, and a port between 1 and 65535.";
             }
             break;
         case 2: { // Auto: a valid http(s) PAC URL required
@@ -561,6 +564,18 @@ static const NSInteger kFieldAetherLicense = 33;
            ([self.modal.aetherTransport isEqualToString:@"masque-h2"] || [self.modal.aetherTransport isEqualToString:@"masque-both"]);
 }
 
+/// Aether's handshake proxy carries the first handshake of an HTTP/3 connection, so it needs MASQUE (HTTP/3) and Tor Off
+- (BOOL)aetherOffersHandshakeProxy {
+    NSString *transport = self.modal.aetherTransport, *tor = self.modal.aetherTor;
+    return [self isAether] && [transport isEqualToString:@"masque"] && (tor.length == 0 || [tor isEqualToString:@"off"]);
+}
+
+/// Protocols whose connection takes no proxy, and Aether when the handshake proxy does not apply
+- (BOOL)hidesProxySection {
+    return [self isSSH] || [self isOpenVPN] || [self isWireGuard] || [self isOpenConnect] || [self isWaterWall] ||
+           ([self isAether] && ![self aetherOffersHandshakeProxy]);
+}
+
 /// Custom SNI acts on the MASQUE handshakes: H3, H2 or both, also via Tor, not WireGuard or Tor Only
 - (BOOL)aetherOffersSni {
     return [self isAether] && ![self.modal.aetherTor isEqualToString:@"only"] && ![self.modal.aetherTransport isEqualToString:@"wg"];
@@ -714,7 +729,7 @@ static const NSInteger kFieldAetherLicense = 33;
     switch (section) {
         case 1: return @"SERVER";
         case 2: return ([self isAether] || [self isWaterWall]) ? nil : ([self isOpenVPN] && ![self ovpnNeedsAuth] ? nil : ([self isWireGuard] ? nil : @"AUTHENTICATION"));  // OpenVPN/WireGuard: credentials live in the imported file
-        case 3: return ([self isSSH] || [self isOpenVPN] || [self isWireGuard] || [self isOpenConnect] || [self isAether] || [self isWaterWall]) ? nil : @"PROXY";  // hidden where unsupported
+        case 3: return [self hidesProxySection] ? nil : [self isAether] ? @"HANDSHAKE PROXY" : @"PROXY";  // hidden where unsupported
         case 4: return @"OPTIONS";
         default: return nil;
     }
@@ -722,7 +737,7 @@ static const NSInteger kFieldAetherLicense = 33;
 
 // The SSH/OpenVPN/WireGuard proxy section (unsupported) collapses fully
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
-    if (([self isSSH] || [self isOpenVPN] || [self isWireGuard] || [self isOpenConnect] || [self isAether] || [self isWaterWall]) && section == 3) {
+    if (([self hidesProxySection]) && section == 3) {
         return CGFLOAT_MIN;
     }
     if (([self isAether] && (section == 1 || section == 2)) || ([self isWaterWall] && section == 2) ||
@@ -733,7 +748,7 @@ static const NSInteger kFieldAetherLicense = 33;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
-    if (([self isSSH] || [self isOpenVPN] || [self isWireGuard] || [self isOpenConnect] || [self isAether] || [self isWaterWall]) && section == 3) {
+    if (([self hidesProxySection]) && section == 3) {
         return CGFLOAT_MIN;
     }
     // Aether's server section keeps its footer (what its rows do); its empty section 2 has none
@@ -774,6 +789,9 @@ static const NSInteger kFieldAetherLicense = 33;
     }
     if (section == 2 && [self ovpnNeedsAuth]) {
         return @"This .ovpn profile requires username/password authentication (auth-user-pass). Enter the credentials from your administrator.";
+    }
+    if (section == 3 && [self isAether]) {
+        return @"The handshake proxy carries only the first handshake of each HTTP/3 connection: the connection is set up through the proxy and then moves to this network, so Cloudflare places the WARP exit in the proxy's country while the traffic goes direct. HTTP CONNECT or SOCKS5; only with MASQUE (HTTP/3) and Tor Off.";
     }
     if (section == 3 && self.modal.proxyMode != 0 &&
         ![SSAuthCapabilities sharedCapabilities].supportsProxy) {
@@ -899,8 +917,11 @@ static const NSInteger kFieldAetherLicense = 33;
             }
             return [self isCertificateMode] ? 4 : 6;
         case 3: // PROXY: Mode (+ fields per mode)
-            if ([self isOpenConnect] || [self isSSH] || [self isOpenVPN] || [self isWireGuard] || [self isAether] || [self isWaterWall]) {
+            if ([self hidesProxySection]) {
                 return 0;   // libopenconnect proxy support is not wired yet; SSH/OpenVPN/WireGuard likewise
+            }
+            if ([self isAether]) {
+                return self.modal.proxyMode == 1 ? 6 : 1;   // Mode (None/Manual), Address, Port, Type, Username, Password
             }
             if ([self isSoftEther]) {
                 switch (self.modal.proxyMode) {
@@ -1234,7 +1255,7 @@ static const NSInteger kFieldAetherLicense = 33;
         if (indexPath.row == 0) {
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
             cell.textLabel.text = @"Mode";
-            UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"None", @"Manual", @"Auto"]];
+            UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:[self isAether] ? @[@"None", @"Manual"] : @[@"None", @"Manual", @"Auto"]];
             seg.selectedSegmentIndex = self.modal.proxyMode;
             seg.tag = kSegmentProxyMode;
             [seg addTarget:self action:@selector(proxyModeChanged:) forControlEvents:UIControlEventValueChanged];
@@ -1243,12 +1264,12 @@ static const NSInteger kFieldAetherLicense = 33;
             return cell;
         }
         if (self.modal.proxyMode == 1) {
-            if ([self isSoftEther] && indexPath.row == 3) {
+            if (([self isSoftEther] || [self isAether]) && indexPath.row == 3) {
                 return [self segmentCellWithTitle:@"Type" items:@[@"HTTP", @"SOCKS5"]
                                          selected:[self.modal.proxyType isEqualToString:@"socks5"] ? 1 : 0
                                            action:@selector(seProxyTypeChanged:) tag:kSegmentSEProxyType];
             }
-            NSInteger fieldRow = [self isSoftEther] && indexPath.row > 3 ? indexPath.row - 1 : indexPath.row;
+            NSInteger fieldRow = ([self isSoftEther] || [self isAether]) && indexPath.row > 3 ? indexPath.row - 1 : indexPath.row;
             switch (fieldRow) {
                 case 1:
                     return [self textCellWithTitle:@"Address" text:self.modal.proxyAddress placeholder:@"Required"

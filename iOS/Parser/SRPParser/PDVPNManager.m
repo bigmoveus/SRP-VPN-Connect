@@ -932,6 +932,9 @@ static NSMutableDictionary *SRPWaterWallProviderOptions(NSDictionary *server, BO
     if ([server[@"type"] isEqualToString:@"aether"] && [server[@"ae_tor"] length] > 0 && ![server[@"ae_tor"] isEqualToString:@"off"]) {
         [uri appendFormat:@"&ae_tor=%@", server[@"ae_tor"]];
     }
+    if ([server[@"type"] isEqualToString:@"aether"] && [server[@"proxy_type"] length] > 0) {
+        [uri appendFormat:@"&proxy_type=%@", server[@"proxy_type"]];   // the handshake proxy's protocol
+    }
     if (([server[@"type"] isEqualToString:@"wireguard"] || [server[@"type"] isEqualToString:@"amnezia"]) && [server[@"wg_conf"] length] > 0) {
         [uri appendFormat:@"&wg_conf=%@", [server[@"wg_conf"] stringByAddingPercentEncodingWithAllowedCharacters:querySafe]];
     }

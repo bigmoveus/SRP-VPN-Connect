@@ -4,6 +4,9 @@ All notable changes to SRP VPN Connect are recorded here. Every commit adds its 
 
 ## Unreleased
 
+### Added
+- Aether on iPhone and Android: an optional **HANDSHAKE PROXY** section for MASQUE over HTTP/3 with Tor Off: Mode None or Manual, Address, Port, Type (HTTP CONNECT or SOCKS5), Username and Password, the password in the Keychain or Android's encrypted store. With Manual, the engine (`AETHER_HANDSHAKE_VIA`) sets up each HTTP/3 connection through the proxy and then moves it to the phone's own network, so the WARP exit is in the proxy's country while the traffic goes direct. Psiphon is not used. Save refuses an address with a scheme, path, user or space and a port outside 1 to 65535; the log says `handshake=proxy` or `handshake=direct` and never the proxy's address or credentials. Tested on the iPhone 12 (Debug build, SOCKS5 and HTTP CONNECT with a username and a password with special characters) and on the Samsung (release-signed APK, SOCKS5: WARP exit `loc=DE` through the proxy, `loc=TR` without it). Not in a build yet.
+
 ### Changed
 - Documentation: the Aether pages name TestFlight build 55 and APK 1.2.0 (20) as the first releases with Aether 2.5.0 and several names in SNI Hostname, with the release checks: on the iPhone a Release build of build 55's code over MASQUE HTTP/2 with two names, HTTP/3 and Tor Only, each with four 10 MiB downloads; APK 1.2.0 (20) over HTTP/3 and HTTP/2 with two names on the Samsung.
 

@@ -234,6 +234,8 @@ NS_ASSUME_NONNULL_BEGIN
 +(BOOL)isValidCustomSni:(NSString*)sni;
 /// Aether's Custom SNI must be a domain name, or several separated by commas: the engine refuses an IP address or anything else at its start
 +(BOOL)isValidAetherSni:(NSString*)sni;
+/// Aether's handshake proxy: a host name or IP address (no scheme, path, user or space) and a port from 1 to 65535
++(BOOL)isValidAetherProxyAddress:(NSString*)address port:(NSString*)port;
 
 @end
 

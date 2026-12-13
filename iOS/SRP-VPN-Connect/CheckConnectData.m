@@ -112,6 +112,7 @@ static NSString *SRPStoreProfileSecret(NSString *value, NSString *existing, NSMu
         if (modal.aetherScan.length > 0) d[@"ae_scan"] = modal.aetherScan;
         if (modal.aetherLicense.length > 0) d[@"ae_license"] = modal.aetherLicense;
         if (modal.aetherTor.length > 0) d[@"ae_tor"] = modal.aetherTor;
+        if (modal.proxyType.length > 0) d[@"proxy_type"] = modal.proxyType;   // the handshake proxy's protocol
     }
     if ([modal.protocolType isEqualToString:@"waterwall"]) {
         if (modal.waterwallChainJSON.length == 0 && modal.waterwallChainRef.length == 0) {

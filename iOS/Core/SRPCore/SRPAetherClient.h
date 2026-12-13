@@ -44,6 +44,12 @@ typedef void(^SRPAetherConnectedCallback)(void);
 @property (nonatomic, strong, nullable) NSString *torMode;
 /// Custom SNI: the domain name the MASQUE handshakes send in place of www.cloudflare.com (nil = the engine's default)
 @property (nonatomic, strong, nullable) NSString *masqueSNI;
+/// The handshake proxy (AETHER_HANDSHAKE_VIA): the first HTTP/3 handshake goes through it and the connection then
+/// moves to this network; used only with MASQUE over HTTP/3 and Tor off
+@property (nonatomic, strong, nullable) NSString *handshakeProxy;
+/// The URL the engine takes for the handshake proxy, with the username and password percent-encoded
++ (NSString *)handshakeProxyURLWithType:(NSString *)type host:(NSString *)host port:(NSString *)port
+                               username:(nullable NSString *)username password:(nullable NSString *)password;
 /// TLS ClientHello fragmentation for the MASQUE-H2 transport (the engine's
 /// fragment layer): 0 = off, 1 = auto (engine defaults + SNI split),
 /// 2 = manual (fragMin/fragMax byte range)
