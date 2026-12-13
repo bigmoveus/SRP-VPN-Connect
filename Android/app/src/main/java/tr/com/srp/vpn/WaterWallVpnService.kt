@@ -78,7 +78,7 @@ class WaterWallVpnService : VpnService(), WaterWallClient.Host {
             ACTION_DISCONNECT -> disconnect()
             ACTION_CONNECT -> connect(intent.getStringExtra(EXTRA_PROFILE), intent.getBooleanExtra(EXTRA_ALLOW_UNTRUSTED, false))
             // Android starts the service itself for an always-on VPN.
-            else -> if (client == null && !connecting) connect(getSharedPreferences(PREFERENCES, MODE_PRIVATE).getString(KEY_LAST_PROFILE, null))
+            else -> if (client == null && !connecting && AppSettings(this).privacyAccepted) connect(getSharedPreferences(PREFERENCES, MODE_PRIVATE).getString(KEY_LAST_PROFILE, null))
         }
         return START_NOT_STICKY
     }

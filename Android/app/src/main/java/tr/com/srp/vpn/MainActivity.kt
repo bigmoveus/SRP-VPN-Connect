@@ -97,6 +97,7 @@ private fun App() {
     var pendingConnect by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingUntrusted by rememberSaveable { mutableStateOf(false) }
     var checking by remember { mutableStateOf(false) }
+    var privacyAccepted by remember { mutableStateOf(AppSettings(context).privacyAccepted) }
     val status by VpnState.status.collectAsState()
 
     fun send(action: String, profileId: String? = null, allowUntrusted: Boolean = false) {
@@ -230,6 +231,10 @@ private fun App() {
                     ui.prompt = null
                     prompt.onDone(text)
                 }
+            }
+            if (!privacyAccepted) PrivacyNotice {
+                AppSettings(context).privacyAccepted = true
+                privacyAccepted = true
             }
         }
     }

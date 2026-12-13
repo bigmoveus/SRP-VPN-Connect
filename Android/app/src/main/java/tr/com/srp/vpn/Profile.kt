@@ -328,9 +328,15 @@ class AppSettings(context: Context) {
         get() = preferences.getString(GEOIP_URL, null).orEmpty()
         set(value) = preferences.edit().apply { if (value.isEmpty()) remove(GEOIP_URL) else putString(GEOIP_URL, value) }.apply()
 
+    /** The user tapped I Agree on the Privacy page; nothing connects before it */
+    var privacyAccepted: Boolean
+        get() = preferences.getBoolean(PRIVACY, false)
+        set(value) = preferences.edit().putBoolean(PRIVACY, value).apply()
+
     private companion object {
         const val INPUT = "SRPWaterWallInput"
         const val GEOIP_URL = "SRPGeoIPUpdateURL"
+        const val PRIVACY = "SRPPrivacyNoticeAccepted"
     }
 }
 
