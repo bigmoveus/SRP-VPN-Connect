@@ -4,8 +4,10 @@ All notable changes to SRP VPN Connect are recorded here. Every commit adds its 
 
 ## Unreleased
 
+## 1.2.0 (55) - 2026-12-13
+
 ### Changed
-- Aether on iPhone and Android: the engine moves to our fork's tag `v2.5.0-srp.1`, Aether's release 2.5.0 with the app's changes (the YE2 pin, the C interface's logger and Tor, the debug-level SOCKS5 log, outbound netstack packets kept). From 2.5.0 every HTTP/3 connection starts with a STUN request and the endpoint scan tries several Cloudflare names as the server name. **SNI Hostname** takes several names separated by commas, without spaces, tried in turn; the footer and Save's message say so. Tested: the engine's 513 unit tests; on the iPhone 12 (Debug) MASQUE H3, H2, both with two names, WARP via Tor and Tor Only with four 10 MiB downloads each; on the Samsung (release-signed APK) Save's refusal of a space, H2 with two names, H3 without Custom SNI and WARP via Tor; the field's unit tests on both platforms. Not in a build yet.
+- Aether on iPhone and Android: the engine moves to our fork's tag `v2.5.0-srp.1`, Aether's release 2.5.0 with the app's changes (the YE2 pin, the C interface's logger and Tor, the debug-level SOCKS5 log, outbound netstack packets kept). From 2.5.0 every HTTP/3 connection starts with a STUN request and the endpoint scan tries several Cloudflare names as the server name. **SNI Hostname** takes several names separated by commas, without spaces, tried in turn; the footer and Save's message say so. Tested: the engine's 513 unit tests; on the iPhone 12 (Debug) MASQUE H3, H2, both with two names, WARP via Tor and Tor Only with four 10 MiB downloads each; on the Samsung (release-signed APK) Save's refusal of a space, H2 with two names, H3 without Custom SNI and WARP via Tor; the field's unit tests on both platforms.
 - Documentation: the Aether and AmneziaWG pages name TestFlight build 54 and APK 1.2.0 (19) as the first releases with Custom SNI and the forks' new tags, with the release checks: on the iPhone a Release build of build 54's code connected over MASQUE HTTP/2 and HTTP/3 with a custom SNI, answered DNS over UDP and took four 10 MiB downloads; APK 1.2.0 (19) connected over both with the custom SNI on the Samsung.
 
 ## 1.2.0 (54) - 2026-12-12
