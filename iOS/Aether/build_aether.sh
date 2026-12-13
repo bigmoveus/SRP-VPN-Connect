@@ -1,12 +1,12 @@
 #!/bin/bash
-# Rebuilds libaether.a from our fork of Aether (github.com/bigmoveus/Aether, AGPL-3.0): upstream main c6ec2ad (v2.4.0
-# and 98 later commits) with the app's changes as commits (the Let's Encrypt YE2 pin, matched anywhere in the chain, the
+# Rebuilds libaether.a from our fork of Aether (github.com/bigmoveus/Aether, AGPL-3.0): upstream v2.5.0 (88393a6)
+# with the app's changes as commits (the Let's Encrypt YE2 pin, matched anywhere in the chain, the
 # logger and Tor through the C interface, the SOCKS5 request log at debug level, outbound netstack packets kept when the
-# carrier's channel is full), pinned by the commit of tag v2.4.0-srp.3.
+# carrier's channel is full), pinned by the commit of tag v2.5.0-srp.1.
 # LTO must be OFF for the staticlib: with lto=fat the C FFI symbols get internalized and the archive exports nothing.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PIN="83e22b5615d90368e37f4db81078e2f7deeeebf6"   # tag v2.4.0-srp.3
+PIN="3345824fba3e6675ed8adc1138f491680c912641"   # tag v2.5.0-srp.1
 
 WORK="${WORK:-$SCRIPT_DIR/.build/fork}"
 if [ ! -d "$WORK/.git" ]; then

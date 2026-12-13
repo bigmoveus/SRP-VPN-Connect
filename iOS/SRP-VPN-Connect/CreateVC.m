@@ -385,7 +385,7 @@ static const NSInteger kFieldAetherLicense = 33;
             break;
     }
     if ([self aetherOffersSni] && self.modal.customSniEnabled && ![NodeModel isValidAetherSni:self.modal.customSni]) {
-        return @"Custom SNI must be a domain name, such as www.example.com, without a scheme, port, path or IP address.";
+        return @"Custom SNI must be a domain name, such as www.example.com, or several separated by commas without spaces, and without a scheme, port, path or IP address.";
     }
     if (![self isSoftEther] && ![self isAether] && self.modal.customSniEnabled && ![NodeModel isValidCustomSni:self.modal.customSni]) {
         return @"Custom SNI must be a bare hostname, without a scheme, port, path or spaces.";
@@ -819,7 +819,7 @@ static const NSInteger kFieldAetherLicense = 33;
         NSString *options = @"Aether counts as connected once a test connection through the tunnel went through. When the session ends, or two test connections through it fail (one every 20 seconds, and one at once after a network change), it stopped working: Auto Reconnect sets up a new session and Retry Times limits the attempts (empty = no limit); before the first connection, Retry Times adds attempts. Off: the VPN disconnects with the reason. On Sleep: Off closes the session while the device sleeps and connects again at wake only with Auto Reconnect; Pause closes it and connects again at wake; Stay keeps it. Aether always uses the network the phone uses, so there is no Switch to Wi-Fi option.";
         NSString *base = [@"Aether connects to Cloudflare WARP; no server or account is needed. Tor Only exits through the Tor network (no WARP); WARP via Tor dials the tunnel through Tor (slow to connect). " stringByAppendingString:options];
         if ([self aetherOffersSni]) {
-            base = [base stringByAppendingString:@" Custom SNI puts another domain name in the ClientHello of the MASQUE handshakes, over HTTP/3 and HTTP/2, in place of www.cloudflare.com; Cloudflare's MASQUE servers answer every name with their own key, which the app checks."];
+            base = [base stringByAppendingString:@" The MASQUE handshakes, over HTTP/3 and HTTP/2, start with www.cloudflare.com in their ClientHello, and the endpoint scan also tries other Cloudflare names. Custom SNI uses your domain name instead, or several separated by commas, tried in turn; Cloudflare's MASQUE servers answer every name with their own key, which the app checks."];
         }
         if ([self aetherOffersFragmentation]) {
             return [base stringByAppendingString:@" MASQUE H2 runs over TCP+TLS (useful where QUIC/UDP is filtered); TLS Fragmentation splits the handshake's ClientHello into smaller writes — Auto picks safe sizes and splits at the SNI, Manual sets the byte range."];

@@ -68,7 +68,11 @@ class AetherProfileTest {
         assertTrue(saved, "\"custom_sni_enabled\":true" in saved.replace(" ", "") && "\"sni\":\"www.example.com\"" in saved.replace(" ", ""))
         assertEquals(null, aetherValidationMessage(profiles[0]))
         // The engine refuses these at its start: an address, a single label, a scheme, a port, a bad label
-        listOf("1.1.1.1", "localhost", "https://www.example.com", "www.example.com:443", "-a.example.com", "a..example.com").forEach {
+        listOf("www.example.com,cdnjs.cloudflare.com").forEach {
+            assertTrue(it, isValidAetherSni(it))
+        }
+        listOf("1.1.1.1", "localhost", "https://www.example.com", "www.example.com:443", "-a.example.com", "a..example.com",
+            "", "www.example.com,", ",www.example.com", "a.example.com,,b.example.com", "www.example.com,1.1.1.1", "www.example.com, cdnjs.cloudflare.com").forEach {
             assertFalse(it, isValidAetherSni(it))
             assertTrue(it, aetherValidationMessage(profiles[0].copy(customSni = it)) != null)
         }

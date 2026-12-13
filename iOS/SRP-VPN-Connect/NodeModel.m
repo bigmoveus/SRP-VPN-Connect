@@ -50,6 +50,15 @@ static NodeModel * modal = nil;
 }
 
 +(BOOL)isValidAetherSni:(NSString*)sni {
+    // The engine takes a comma-separated list and tries the names in turn; no spaces, since the tunnel URI carries it as typed
+    if (sni.length == 0) return NO;
+    for (NSString *piece in [sni componentsSeparatedByString:@","]) {
+        if (![self isValidAetherSniName:piece]) return NO;
+    }
+    return YES;
+}
+
++(BOOL)isValidAetherSniName:(NSString*)sni {
     NSString *label = @"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?";
     NSString *pattern = [NSString stringWithFormat:@"^%@(\\.%@)+$", label, label];
     if (sni.length == 0 || sni.length > 253 || [sni rangeOfString:pattern options:NSRegularExpressionSearch].location == NSNotFound) return NO;

@@ -11,7 +11,7 @@
 <body>
 <main>
 <h1>Aether</h1>
-<p class="lead">Aether connects to Cloudflare WARP, Cloudflare's free VPN service. The phone needs no server and no account. SRP VPN Connect runs the Aether engine on iPhone and Android. That engine is our fork of Aether (<a href="https://github.com/bigmoveus/Aether">github.com/bigmoveus/Aether</a>, tag <code>v2.4.0-srp.3</code>): Aether's main branch of 11 December 2026 with the app's changes (<a href="configuration.html#engine">Configuration Reference</a>).</p>
+<p class="lead">Aether connects to Cloudflare WARP, Cloudflare's free VPN service. The phone needs no server and no account. SRP VPN Connect runs the Aether engine on iPhone and Android. That engine is our fork of Aether (<a href="https://github.com/bigmoveus/Aether">github.com/bigmoveus/Aether</a>, tag <code>v2.5.0-srp.1</code>): Aether's release 2.5.0 of 12 December 2026 with the app's changes (<a href="configuration.html#engine">Configuration Reference</a>).</p>
 
 <h2>What Aether does</h2>
 <p>The phone runs the engine. It registers a free WARP identity once and keeps it. It finds a WARP endpoint that answers and opens the tunnel to it. The phone's traffic leaves the internet at Cloudflare, with a Cloudflare address. The tunnel runs over MASQUE on HTTP/3 (QUIC over UDP), over MASQUE on HTTP/2 (TCP and TLS, where UDP is blocked), or over WARP's WireGuard. A WARP+ license and Tor are optional.</p>
@@ -25,7 +25,7 @@
 
 <h2>Where to start</h2>
 <ol>
-  <li>Install the app: on iPhone from TestFlight, on Android by building it from the source; see <a href="../waterwall/installation.html">Installation</a>. <!-- install:begin -->Our tests ran the code of commit <code>80f12f3d</code> on both phones; the iPhone's two Retry Times cases ran on a Debug build of <code>eb3c0467</code>, which adds only their test switch. On iPhone use TestFlight build 46 (commit <code>a77a689a</code>) or later, the first with this code; on Android, APK 1.2.0 (11) or later. Custom SNI and the engine of 12 December 2026 need build 54 (commit <code>d160da09</code>) or APK 1.2.0 (19) or later.<!-- install:end --></li>
+  <li>Install the app: on iPhone from TestFlight, on Android by building it from the source; see <a href="../waterwall/installation.html">Installation</a>. <!-- install:begin -->Our tests ran the code of commit <code>80f12f3d</code> on both phones; the iPhone's two Retry Times cases ran on a Debug build of <code>eb3c0467</code>, which adds only their test switch. On iPhone use TestFlight build 46 (commit <code>a77a689a</code>) or later, the first with this code; on Android, APK 1.2.0 (11) or later. Custom SNI and the engine of 12 December 2026 need build 54 (commit <code>d160da09</code>) or APK 1.2.0 (19) or later. Aether 2.5.0 and several names in <strong>SNI Hostname</strong> are in the source since 13 December 2026 and not yet in a TestFlight build or release APK.<!-- install:end --></li>
   <li>Add an Aether profile and connect: <a href="app-setup.html">Setting up the app</a>. Nothing else is needed.</li>
   <li>Every setting of the profile, and what it does: <a href="configuration.html">Configuration Reference</a>.</li>
   <li>If it does not connect: <a href="troubleshooting.html">Troubleshooting</a>.</li>

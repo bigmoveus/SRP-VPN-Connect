@@ -26,8 +26,9 @@ internal const val AETHER_OPTIONS_LEAD =
         "dials the tunnel through Tor (slow to connect). "
 
 internal const val AETHER_SNI_NOTE =
-    " Custom SNI puts another domain name in the ClientHello of the MASQUE handshakes, over HTTP/3 and HTTP/2, in place of " +
-        "www.cloudflare.com; Cloudflare's MASQUE servers answer every name with their own key, which the app checks."
+    " The MASQUE handshakes, over HTTP/3 and HTTP/2, start with www.cloudflare.com in their ClientHello, and the endpoint scan also " +
+        "tries other Cloudflare names. Custom SNI uses your domain name instead, or several separated by commas, tried in turn; " +
+        "Cloudflare's MASQUE servers answer every name with their own key, which the app checks."
 
 internal const val AETHER_FRAGMENT_NOTE =
     " MASQUE H2 runs over TCP+TLS (useful where QUIC/UDP is filtered); TLS Fragmentation splits the handshake's ClientHello into smaller " +
@@ -50,14 +51,16 @@ internal fun aetherOffersFragmentation(profile: Profile) =
 /** Custom SNI acts on the MASQUE handshakes: H3, H2 or both, also via Tor, not WireGuard or Tor Only */
 internal fun aetherOffersSni(profile: Profile) = profile.isAether && profile.aetherTor != "only" && profile.aetherTransport != "wg"
 
-/** Aether's Custom SNI must be a domain name: the engine refuses an IP address or anything else at its start */
-internal fun isValidAetherSni(sni: String) =
-    sni.length <= 253 && '.' in sni && isValidCustomSni(sni) && !sni.substringAfterLast('.').all { it.isDigit() }
+/** Aether's Custom SNI must be a domain name, or several separated by commas (the engine tries them in turn): the engine
+ *  refuses an IP address or anything else at its start */
+internal fun isValidAetherSni(sni: String) = sni.isNotEmpty() && sni.split(',').all {
+    it.length <= 253 && '.' in it && isValidCustomSni(it) && !it.substringAfterLast('.').all { c -> c.isDigit() }
+}
 
 /** The first reason an Aether profile cannot be saved yet, in the iOS editor's words; nothing else needs entering */
 internal fun aetherValidationMessage(profile: Profile): String? =
     if (aetherOffersSni(profile) && profile.customSniEnabled && !isValidAetherSni(profile.customSni))
-        "Custom SNI must be a domain name, such as www.example.com, without a scheme, port, path or IP address." else null
+        "Custom SNI must be a domain name, such as www.example.com, or several separated by commas without spaces, and without a scheme, port, path or IP address." else null
 
 @Composable
 internal fun AetherSections(draft: Profile, onChange: (Profile) -> Unit, push: (EditorPage) -> Unit) {

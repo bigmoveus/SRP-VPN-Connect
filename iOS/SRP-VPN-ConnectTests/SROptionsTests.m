@@ -664,12 +664,15 @@ static NSDictionary *SRPFieldsOfProfile(NodeModel *profile) {
 }
 
 - (void)testAetherSniIsADomainName {
-    for (NSString *name in @[@"www.example.com", @"consumer-masque.cloudflareclient.com", @"a.b", @"x1.example.com"]) {
+    for (NSString *name in @[@"www.example.com", @"consumer-masque.cloudflareclient.com", @"a.b", @"x1.example.com",
+                             @"www.example.com,cdnjs.cloudflare.com"]) {
         XCTAssertTrue([NodeModel isValidAetherSni:name], @"%@", name);
     }
     // The engine refuses these at its start: an address, a single label, a scheme, a port, spaces, a bad label
     for (NSString *name in @[@"1.1.1.1", @"104.16.0.1", @"localhost", @"https://www.example.com", @"www.example.com:443",
-                             @"www.example.com/", @"www example.com", @"-a.example.com", @"a..example.com", @"www.example.com.", @""]) {
+                             @"www.example.com/", @"www example.com", @"-a.example.com", @"a..example.com", @"www.example.com.", @"",
+                             @"www.example.com,", @",www.example.com", @"a.example.com,,b.example.com", @"www.example.com,1.1.1.1",
+                             @"www.example.com,auto", @"www.example.com, cdnjs.cloudflare.com"]) {
         XCTAssertFalse([NodeModel isValidAetherSni:name], @"%@", name);
     }
     XCTAssertFalse([NodeModel isValidAetherSni:nil]);
