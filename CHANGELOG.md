@@ -4,6 +4,8 @@ All notable changes to SRP VPN Connect are recorded here. Every commit adds its 
 
 ## Unreleased
 
+## 1.2.0 (57) - 2026-12-13
+
 ### Added
 - iPhone: a **Privacy** page the first time the app opens, as App Store guideline 5.4 asks of VPN apps: the app collects nothing and sends nothing to us, profiles, passwords and logs stay on the device, the traffic goes to the user's VPN servers, Aether registers a WARP device with Cloudflare, the connection check goes to gstatic.com, a WaterWall GeoIP address is downloaded as entered, and the camera only reads QR codes. **I Agree** keeps it from appearing again; the app does not connect before it. Unit test `testPrivacyNoticeNamesWhatGoesWhereAndAgreeingIsKept`.
 
